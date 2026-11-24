@@ -31,7 +31,9 @@ ARG AGENT=""
 # Space-separated; AGENT is the old single-name spelling and is treated as one item.
 ARG AGENTS=""
 
-RUN apk add --no-cache openssh-client ca-certificates \
+# Upgrade the base packages first: a pulled alpine base image can lag behind the Alpine repository.
+RUN apk upgrade --no-cache \
+ && apk add --no-cache openssh-client ca-certificates \
  && arch="$(case "${TARGETARCH:-amd64}" in arm64) echo arm64 ;; *) echo x64 ;; esac)" \
  && cd /tmp \
  && wget -q "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_${arch}.tar.gz" \
