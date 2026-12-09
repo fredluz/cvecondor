@@ -138,6 +138,10 @@ pub struct Net {
     pub osv_head: String,
     /// Extra routes: URL prefix → response body (JSON).
     pub routes: Vec<(String, Value)>,
+    /// Every PUT the double served: URL and JSON body.
+    pub writes: Vec<(String, Value)>,
+    /// A PUT to a `/merge` URL answers this status and message instead of success.
+    pub refuse_merge: Option<(u16, String)>,
 }
 
 impl Net {
@@ -180,8 +184,15 @@ pub fn network(net: &SharedNet, sources: &[SourceDef]) -> impl Fetch + use<> {
     let net = Arc::clone(net);
     let sources = sources.to_vec();
     move |req: Request| -> Result<Response> {
-        let net = net.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut net = net.lock().unwrap_or_else(PoisonError::into_inner);
         let url = req.url.as_str();
+        if req.method == "PUT" {
+            let body: Value = serde_json::from_slice(req.body.as_deref().unwrap_or_default()).unwrap_or(Value::Null);
+            net.writes.push((url.to_string(), body));
+            if let Some((status, message)) = net.refuse_merge.clone().filter(|_| url.ends_with("/merge")) {
+                return reply(status, json!({ "message": message }).to_string());
+            }
+        }
         let source_id = sources.iter().find(|s| s.url == url).map(|s| s.id.as_str()).or_else(|| net.feeds.contains_key(url).then_some(url));
         if let Some(body) = source_id.and_then(|id| net.feeds.get(id)) {
             return reply(200, body.as_str());

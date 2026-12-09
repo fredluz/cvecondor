@@ -1309,7 +1309,7 @@ fn a_finished_response_settles_the_case_by_its_triage_and_pull_requests() {
             &h.config.state_dir,
             &format!("responses/{}.json", slug(key)),
             &json!({ "key": key, "state": "done", "startedAt": "2026-10-21T09:00:00Z", "finishedAt": "2026-10-21T09:30:00Z",
-                "report": file, "prs": cvecondor::fixes::parse_prs(report), "triage": triage }),
+                "report": file, "prs": cvecondor::automerge::parse_prs(report), "triage": triage }),
         )
         .expect("writes the response");
     };
@@ -1324,8 +1324,8 @@ fn a_finished_response_settles_the_case_by_its_triage_and_pull_requests() {
     let cases = h.cases();
     let pr_case = &cases["CVE-2026-7"];
     assert_eq!((pr_case.status(), pr_case.status_reason()), (CaseStatus::Waiting, Some(StatusReason::User)), "{pr_case:?}");
-    assert_eq!(pr_case.status_detail(), "pull request to merge: https://github.com/acme/api/pull/42");
-    assert_eq!(pr_case.pull_requests.as_deref(), Some(&["https://github.com/acme/api/pull/42".to_string()][..]));
+    assert_eq!(pr_case.status_detail(), "pull request to merge: https://github.com/acme/api/pull/42 (no build and test verdict was recorded)");
+    assert_eq!(pr_case.pull_requests.as_deref(), Some(&[cvecondor::automerge::PullRequest::new("https://github.com/acme/api/pull/42")][..]));
     let proposed = &cases["CVE-2026-1111"];
     assert_eq!((proposed.status(), proposed.status_reason()), (CaseStatus::Waiting, Some(StatusReason::User)));
     assert_eq!(proposed.status_detail(), "your decision");
@@ -1388,7 +1388,7 @@ fn done(h: &Harness, key: &str, report: &str, triage: Value) {
         &h.config.state_dir,
         &format!("responses/{}.json", slug(key)),
         &json!({ "key": key, "state": "done", "startedAt": "2026-10-21T08:30:00Z", "finishedAt": "2026-10-21T08:35:00Z",
-            "report": file, "prs": cvecondor::fixes::parse_prs(report), "triage": triage }),
+            "report": file, "prs": cvecondor::automerge::parse_prs(report), "triage": triage }),
     )
     .expect("writes the response");
 }
@@ -1953,4 +1953,257 @@ fn grouping_is_per_place_and_never_chains_advisories_through_a_shared_place() {
     assert_eq!(place_names(grouped), ["repo:acme/api"], "the run covers only the place its advisories share");
     let wide = responded.iter().map(|(c, _)| c).find(|c| c.key == "CVE-2026-1001").expect("the wider advisory runs on its own");
     assert_eq!(place_names(wide), ["repo:acme/api", "repo:acme/web"]);
+}
+
+// ---------- fix pull requests that merge themselves ----------
+
+const GH: &str = "https://api.github.com/repos/acme/api";
+const HOUR: i64 = 3_600_000;
+const BLOCK_OK: &str = "{\"url\": \"https://github.com/acme/api/pull/42\", \"build\": \"ok\", \"tests\": \"ok\"}";
+
+/// What GitHub answers about acme/api#42: head `head`, these check runs, and `pr` laid over the pull request's fields.
+fn github(n: &mut Net, head: &str, runs: Value, pr: Value) {
+    n.routes.retain(|(prefix, _)| !prefix.starts_with(GH));
+    let mut body = json!({ "state": "open", "merged": false, "draft": false, "mergeable": true, "mergeable_state": "clean", "title": "Bump left-pad to 1.0.1", "head": { "sha": head } });
+    body.as_object_mut().expect("an object").extend(pr.as_object().cloned().unwrap_or_default());
+    let total = runs.as_array().map_or(0, Vec::len);
+    n.routes.push((format!("{GH}/pulls/42/merge"), json!({ "merged": true })));
+    n.routes.push((format!("{GH}/pulls/42"), body));
+    n.routes.push((format!("{GH}/commits/{head}/check-runs"), json!({ "total_count": total, "check_runs": runs })));
+    n.routes.push((format!("{GH}/commits/{head}/status"), json!({ "state": "pending", "total_count": 0, "statuses": [] })));
+    n.routes.push((GH.to_string(), json!({ "allow_squash_merge": true, "allow_merge_commit": true })));
+}
+
+fn green() -> Value {
+    json!([{ "name": "build", "status": "completed", "conclusion": "success" }, { "name": "lint", "status": "completed", "conclusion": "skipped" }])
+}
+
+fn red() -> Value {
+    json!([{ "name": "build", "status": "completed", "conclusion": "failure" }, { "name": "lint", "status": "completed", "conclusion": "success" }])
+}
+
+/// A harness whose one case has recorded the fix pull request `block` (a line of its `cvecondor-pr` block).
+fn pr_harness(extra: Value, block: &str, head: &str, runs: Value, pr: Value) -> Harness {
+    let mut config = claude();
+    config.as_object_mut().expect("an object").extend(extra.as_object().cloned().unwrap_or_default());
+    let h = Harness::new(Net::new("2026-10-20T00:00:00Z"), config);
+    h.net(|n| github(n, head, runs, pr));
+    h.put_case(api_case(json!({ "state": "handled", "handledBy": "responder", "handledAt": "2026-10-20T10:00:00Z" })));
+    done(
+        &h,
+        "CVE-2026-9",
+        &format!("## Message\nUpdated, fix PR open.\n\n```cvecondor-pr\n{block}\n```\n"),
+        json!({ "path": "update", "why": "fixed release" }),
+    );
+    h
+}
+
+fn writes(h: &Harness) -> Vec<(String, Value)> {
+    h.net.lock().unwrap_or_else(PoisonError::into_inner).writes.clone()
+}
+
+fn pull_request(h: &Harness) -> cvecondor::automerge::PullRequest {
+    h.cases()["CVE-2026-9"].pull_requests.clone().expect("a pull request")[0].clone()
+}
+
+#[test]
+fn a_passing_fix_pull_request_merges_itself_after_24_hours_and_a_new_push_restarts_the_wait() {
+    let h = pr_harness(json!({}), BLOCK_OK, "aaa", green(), json!({}));
+    h.cycle(); // the head is first seen at 08:06
+    let c = &h.cases()["CVE-2026-9"];
+    assert_eq!((c.status(), c.status_reason()), (CaseStatus::Waiting, Some(StatusReason::Merge)), "{c:?}");
+    assert!(c.status_detail().contains("(not before 2026-10-22T08:06:00.000Z)"), "{}", c.status_detail());
+    h.advance(23 * HOUR);
+    h.cycle();
+    assert!(writes(&h).is_empty(), "23 hours is not 24");
+    // A push at 07:18 the next day: a new head, a new clock.
+    h.advance(10 * 60_000);
+    h.net(|n| github(n, "bbb", green(), json!({})));
+    h.cycle();
+    h.advance(23 * HOUR);
+    h.cycle();
+    assert!(writes(&h).is_empty(), "the new head has sat 23 hours: {:?}", pull_request(&h));
+    h.advance(2 * HOUR);
+    h.cycle();
+    let sent = writes(&h);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].0, format!("{GH}/pulls/42/merge"));
+    assert_eq!(
+        sent[0].1,
+        json!({ "sha": "bbb", "merge_method": "squash", "commit_title": "Bump left-pad to 1.0.1 (#42)", "commit_message": "" }),
+        "only what the change is, for exactly the head that was checked"
+    );
+    let c = &h.cases()["CVE-2026-9"];
+    assert_eq!((c.status(), c.status_reason()), (CaseStatus::Waiting, Some(StatusReason::Applied)), "{c:?}");
+    assert_eq!(pull_request(&h).state, cvecondor::automerge::PrState::Merged);
+    assert!(h.told(NotifyEvent::Urgent).is_empty(), "a merge is not told");
+    h.advance(HOUR);
+    h.cycle();
+    assert_eq!(writes(&h).len(), 1, "merged once");
+}
+
+#[test]
+fn a_repo_without_squash_gets_a_merge_commit_with_the_default_message() {
+    let h = pr_harness(json!({ "autoMerge": { "afterHours": 1 } }), BLOCK_OK, "aaa", json!([]), json!({}));
+    h.net(|n| n.routes.last_mut().expect("the repo").1 = json!({ "allow_squash_merge": false, "allow_merge_commit": true }));
+    h.cycle();
+    h.advance(2 * HOUR);
+    h.cycle();
+    assert_eq!(writes(&h)[0].1, json!({ "sha": "aaa", "merge_method": "merge" }), "a repo with no checks passes, and afterHours is configurable");
+}
+
+#[test]
+fn a_failing_pull_request_is_told_once_per_head_and_waits_on_the_user() {
+    let h = pr_harness(json!({}), BLOCK_OK, "aaa", red(), json!({}));
+    h.cycle();
+    let told = h.told(NotifyEvent::Urgent);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].title, "fix pull request acme/api#42 will not merge itself: CI is red: build");
+    assert_eq!(told[0].urls.as_deref(), Some(&["https://github.com/acme/api/pull/42".to_string()][..]));
+    let c = &h.cases()["CVE-2026-9"];
+    assert_eq!((c.status(), c.status_reason()), (CaseStatus::Waiting, Some(StatusReason::User)), "{c:?}");
+    assert_eq!(c.status_detail(), "pull request to merge: https://github.com/acme/api/pull/42 (CI is red: build)");
+    // Still red at the same head, cycle after cycle, even after the wait is over: nothing more to say.
+    for _ in 0..3 {
+        h.advance(12 * HOUR);
+        h.cycle();
+    }
+    assert_eq!(h.told(NotifyEvent::Urgent).len(), 1);
+    assert!(writes(&h).is_empty(), "never merged while red");
+    // A push that is red again is news; one that passes goes back to waiting out its 24 hours.
+    h.net(|n| github(n, "bbb", red(), json!({})));
+    h.advance(12 * HOUR);
+    h.cycle();
+    assert_eq!(h.told(NotifyEvent::Urgent).len(), 2);
+    h.net(|n| github(n, "ccc", green(), json!({})));
+    h.advance(12 * HOUR);
+    h.cycle();
+    assert_eq!(h.told(NotifyEvent::Urgent).len(), 2);
+    let c = &h.cases()["CVE-2026-9"];
+    assert_eq!((c.status(), c.status_reason()), (CaseStatus::Waiting, Some(StatusReason::Merge)), "{c:?}");
+    h.advance(25 * HOUR);
+    h.cycle();
+    assert_eq!(writes(&h).len(), 1, "passing again, it merges");
+}
+
+#[test]
+fn a_draft_a_conflict_and_a_refused_merge_each_fail_and_are_told() {
+    let h = pr_harness(json!({}), BLOCK_OK, "aaa", green(), json!({ "draft": true }));
+    h.cycle();
+    assert!(h.told(NotifyEvent::Urgent)[0].title.ends_with("it is still a draft"), "{:?}", h.told(NotifyEvent::Urgent));
+    h.net(|n| github(n, "bbb", green(), json!({ "mergeable": false, "mergeable_state": "dirty" })));
+    h.advance(HOUR);
+    h.cycle();
+    assert!(h.told(NotifyEvent::Urgent)[1].title.ends_with("it conflicts with the base branch"));
+    // Clean again, 24 hours on, but the token may not merge.
+    h.net(|n| {
+        github(n, "ccc", green(), json!({}));
+        n.refuse_merge = Some((403, "Resource not accessible by personal access token".to_string()));
+    });
+    h.advance(HOUR);
+    h.cycle();
+    h.advance(25 * HOUR);
+    h.cycle();
+    h.advance(HOUR);
+    h.cycle();
+    let told = h.told(NotifyEvent::Urgent);
+    assert_eq!(told.len(), 3, "{told:?}");
+    assert!(
+        told[2].title.contains("GitHub refused the merge: HTTP 403, Resource not accessible by personal access token (the token needs write access"),
+        "{}",
+        told[2].title
+    );
+}
+
+#[test]
+fn what_the_responder_did_not_verify_is_never_merged_and_costs_no_urgent_line() {
+    for block in ["https://github.com/acme/api/pull/42", "{\"url\": \"https://github.com/acme/api/pull/42\", \"build\": \"ok\"}"] {
+        let h = pr_harness(json!({}), block, "aaa", green(), json!({}));
+        h.cycle();
+        h.advance(48 * HOUR);
+        h.cycle();
+        assert!(writes(&h).is_empty(), "{block}");
+        assert!(h.told(NotifyEvent::Urgent).is_empty(), "{block}");
+        let c = &h.cases()["CVE-2026-9"];
+        assert_eq!((c.status(), c.status_reason()), (CaseStatus::Waiting, Some(StatusReason::User)), "{c:?}");
+        assert!(c.status_detail().ends_with("(no build and test verdict was recorded)"), "{}", c.status_detail());
+    }
+    // The responder's own run found a failure: told, not merged.
+    let failed = "{\"url\": \"https://github.com/acme/api/pull/42\", \"build\": \"ok\", \"tests\": \"failed\"}";
+    let h = pr_harness(json!({}), failed, "aaa", green(), json!({}));
+    h.cycle();
+    assert!(h.told(NotifyEvent::Urgent)[0].title.ends_with("the responder found test failures the base branch does not have"));
+}
+
+#[test]
+fn automatic_merging_is_off_per_repo_and_as_a_whole() {
+    for config in [json!({ "autoMerge": { "except": ["acme/*"] } }), json!({ "autoMerge": false })] {
+        let h = pr_harness(config, BLOCK_OK, "aaa", green(), json!({}));
+        h.cycle();
+        h.advance(72 * HOUR);
+        h.cycle();
+        assert!(writes(&h).is_empty());
+        assert!(h.told(NotifyEvent::Urgent).is_empty());
+        let c = &h.cases()["CVE-2026-9"];
+        assert_eq!((c.status(), c.status_reason()), (CaseStatus::Waiting, Some(StatusReason::User)), "{c:?}");
+        assert!(c.status_detail().contains("automatic merging is off"), "{}", c.status_detail());
+    }
+}
+
+#[test]
+fn a_pull_request_the_user_merged_by_hand_settles_the_case() {
+    let h = pr_harness(json!({ "autoMerge": false }), BLOCK_OK, "aaa", green(), json!({}));
+    h.cycle();
+    h.net(|n| github(n, "aaa", green(), json!({ "state": "closed", "merged": true })));
+    h.advance(HOUR);
+    h.cycle();
+    let c = &h.cases()["CVE-2026-9"];
+    assert_eq!((c.status(), c.status_reason()), (CaseStatus::Waiting, Some(StatusReason::Applied)), "{c:?}");
+    assert_eq!(pull_request(&h).state, cvecondor::automerge::PrState::Merged);
+    assert!(writes(&h).is_empty());
+}
+
+/// A fix PR that merges while its service is down: the case keeps showing the service hold, and when the service is
+/// back it settles on waiting for the inventory, not on a merge that already happened.
+#[test]
+fn a_pull_request_merged_during_a_service_hold_is_what_the_case_returns_to() {
+    let dir = common::TempDir::new("cvecondor-test");
+    let file = dir.path().join("service-state.json");
+    std::fs::write(&file, json!({ "generatedAt": "2026-10-21T08:00:00Z", "containers": api_stopped() }).to_string()).expect("writes the state file");
+    let mut extra = state_config(&file);
+    extra.as_object_mut().expect("an object").extend(claude().as_object().expect("an object").clone());
+    let config = test_config(extra);
+    write_state(&config.state_dir, "inventory.json", &inventory()).expect("writes the inventory");
+    let h = Harness {
+        config,
+        net: shared(Net::new("2026-10-20T00:00:00Z")),
+        rec: recorder(),
+        responded: Arc::default(),
+        runs: Arc::default(),
+        clock: AtomicI64::new(parse_time("2026-10-21T08:00:00Z").expect("a time").as_millisecond()),
+    };
+    h.net(|n| github(n, "aaa", green(), json!({})));
+    h.put_case(api_case(json!({ "state": "handled", "handledBy": "responder", "handledAt": "2026-10-20T10:00:00Z" })));
+    done(
+        &h,
+        "CVE-2026-9",
+        &format!("## Message\nUpdated, fix PR open.\n\n```cvecondor-pr\n{BLOCK_OK}\n```\n"),
+        json!({ "path": "update", "why": "fixed release" }),
+    );
+    h.cycle();
+    let c = &h.cases()["CVE-2026-9"];
+    assert_eq!((c.status(), c.status_reason()), (CaseStatus::Waiting, Some(StatusReason::Service)), "{c:?}");
+    assert_eq!(c.service_prior.as_ref().map(|p| p.reason), Some(StatusReason::Merge), "{c:?}");
+    h.advance(25 * HOUR);
+    std::fs::write(&file, json!({ "generatedAt": "2026-10-22T09:10:00Z", "containers": api_stopped() }).to_string()).expect("writes the state file");
+    h.cycle();
+    assert_eq!(writes(&h).len(), 1, "it merges while the service is down");
+    let c = &h.cases()["CVE-2026-9"];
+    assert_eq!((c.status(), c.status_reason()), (CaseStatus::Waiting, Some(StatusReason::Service)), "the hold stays visible: {c:?}");
+    assert_eq!(c.service_prior.as_ref().map(|p| p.reason), Some(StatusReason::Applied), "the wait it covers for moved on: {c:?}");
+    std::fs::write(&file, json!({ "generatedAt": "2026-10-22T09:15:00Z", "containers": api_running() }).to_string()).expect("writes the state file");
+    h.cycle();
+    let c = &h.cases()["CVE-2026-9"];
+    assert_eq!((c.status(), c.status_reason()), (CaseStatus::Waiting, Some(StatusReason::Applied)), "{c:?}");
+    assert_eq!(h.responded().len(), 0);
 }

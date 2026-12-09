@@ -82,8 +82,8 @@ CVECondor ships a catalogue of about 160 vendors (`src/vendors/catalog.rs`): env
 Ask only what you couldn't find:
 
 1. **The GitHub token shape** (section 4a creates it). Offer the two and let them choose:
-   - **One token (simplest).** The watcher only ever reads with it. The responder gets it as its gh/git login, through `"responder": { "env": { "GH_TOKEN": "${GITHUB_TOKEN}" } }`, to push fix branches and open PRs. The cost: whoever compromises the watcher's machine can write to those repos. That is true of the responder's login anyway, if both run in one place.
-   - **Separate (stricter).** The watcher's token is read-only. The responder acts with its own login on that machine (`gh auth login` as the user who runs it, or a second token in `responder.env`). A compromise of the watcher alone can't write.
+   - **One token (simplest).** The watcher reads with it, and merges passing fix PRs with it (below, step 6). The responder gets it as its gh/git login, through `"responder": { "env": { "GH_TOKEN": "${GITHUB_TOKEN}" } }`, to push fix branches and open PRs. The cost: whoever compromises the watcher's machine can write to those repos. That is true of the responder's login anyway, if both run in one place.
+   - **Separate (stricter).** The watcher's collector token is read-only. The responder acts with its own login on that machine (`gh auth login` as the user who runs it, or a second token in `responder.env`). A compromise of the watcher alone can't write. Merging needs a token that may merge, so this shape also names a second token for it, in `autoMerge.token` (its own env variable, created like the first, for the same repos), or turns automatic merging off.
 2. **A classifier.dev key** (optional; section 4e puts it in). Say what it does and what they lose without it: it judges the written advisories (CERT-EU, vendor bulletins, CVE records that name a product without version ranges, security news) and vendor incident posts against what they run. Without it, plain name matching decides: a prose advisory naming something they run opens a case even when it doesn't apply, and every vendor post or headline that names one of their vendors with an incident word opens a vendor case (and, with a responder, a run on their subscription to check it). Nothing is missed either way; the difference is noise. Three choices: their own key (best), `"classifier": { "anonymous": true }` (classifier.dev's free anonymous tier, rate-limited, no account), or none (leave `classifier` out).
 3. **Every way urgent things can reach them** (section 4c: their agent's own chat, desktop notifications, phone push, Telegram, Slack, email, a webhook; urgent goes to all of them, never one alone), and **where else they talk to their agent**, if anywhere besides this CLI. Tell them the rule first: only urgent things are pushed, one short line each (something exploitable now, or the responder working around or stopping something: what, where, what is being done). Everything else waits for their agent: you read it when they open you and tell them in a few lines.
 4. **Where it runs** (step 1), if not settled.
@@ -94,6 +94,7 @@ Ask only what you couldn't find:
    - for a server's own packages (OpenSSL, OpenSSH), the server's collector name. A client-facing server is listed by that name.
 6. **How the responder may act.** Tell them how it works, then ask the two questions:
    - **When a fixed release exists, it updates automatically.** It applies the update without investigating, batched per host and per repo (one pull request per repo, opened with their own git login and never merged by it; you merge one when they tell you to), checks the service still works, and tells them. This is on by default. Ask which services, if any, should only get a proposal instead; they go in `responder.updateExcept`.
+   - **A passing fix PR merges itself after 24 hours.** The watcher merges a fix PR once its newest commit has sat 24 hours (long enough for a poisoned release to be caught and pulled), it merges cleanly, its CI checks pass, and the responder's own run found the build and tests no worse than the base branch's; a new push restarts the 24 hours. This is on by default. Tell them, and confirm it: whether 24 hours is right (`autoMerge.afterHours`), and which repos, if any, they want to merge by hand (`autoMerge.except`, `owner/name` globs); switching it off entirely is `"autoMerge": false`. A PR that fails any of this is never merged: the case waits on them with what failed, and they get one urgent line per failing push. A repo's own branch rules (required reviews) still hold: a merge GitHub refuses is told the same way. Merging needs the GitHub token to have the permission to merge (section 4a).
    - **When no fix exists, it first checks whether the vulnerability is exploitable on their system.**
      - If it isn't, they hear "you'll need to update, but you're fine for now" with why, and the watcher tracks the fix.
      - If it is, they are told at once, and the responder works around it (guard, disable the feature, block the path, pin the dependency; a restorable stop only as a last resort).
@@ -138,12 +139,14 @@ Tell them to open github.com and click:
    | Permission | One token | Read-only (separate) | Why |
    |---|---|---|---|
    | Contents | Read and write | Read-only | read lockfiles, manifests, Dockerfiles; with write, the responder pushes fix branches |
-   | Pull requests | Read and write | (none) | the responder opens fix PRs |
+   | Pull requests | Read and write | (none) | the responder opens fix PRs; the watcher reads them and merges passing ones |
+   | Checks | Read-only | (none) | the watcher reads a PR's CI results before merging it |
+   | Commit statuses | Read-only | (none) | the same, for CI that reports as statuses |
    | Metadata | Read-only | Read-only | added automatically; lists the repos |
    | Secrets | Read-only (optional) | Read-only (optional) | Actions secret **names** only, never values; tells breach impact which keys live in CI |
    | Deployments | Read-only (optional) | Read-only (optional) | where each repo deploys (Vercel, Fly, …), for exposure and vendors |
 
-   Leave everything else at "No access". A write token can push branches but cannot bypass branch protection; the responder never merges.
+   Leave everything else at "No access". A write token can push branches but cannot bypass branch protection. The responder never merges; the watcher does, with this token (or `autoMerge.token`, which then needs Contents and Pull requests write, and Checks and Commit statuses read, on the same repos), only for the fix PRs described in step 6. Without the permission to merge, a passing PR waits on the user and says so.
 7. **Generate token**, copy it, and run the env-file recipe with `NAME` = `GITHUB_TOKEN`.
 
 Revoking it later: the same Fine-grained tokens page → the token → **Delete**.
@@ -325,5 +328,5 @@ Then tell the user, briefly:
 - the baseline (critical/high per service);
 - secrets to move or rotate;
 - dead deployments worth shutting down;
-- what the responder does on its own: it updates when a fix exists (except in `updateExcept`; pull requests it never merges, you do when they say so), and it works around exploitable problems or stops a service only in `actOn`; on a server, only through the act account if they set it up; everything else it only proposes;
+- what the responder does on its own: it updates when a fix exists (except in `updateExcept`; a passing fix PR merges itself after the wait they confirmed, 24 hours by default, and a failing one waits for them; you merge one earlier only when they tell you to), and it works around exploitable problems or stops a service only in `actOn`; on a server, only through the act account if they set it up; everything else it only proposes;
 - what isn't covered.

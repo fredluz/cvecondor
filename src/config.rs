@@ -17,6 +17,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::automerge::{AutoMerge, DEFAULT_AFTER_HOURS};
 use crate::name::{ENV_PREFIX, NAME};
 use crate::vendors::catalog::{VendorFeed, VendorFeedKind};
 
@@ -415,6 +416,8 @@ pub struct Config {
     pub runbooks: Option<PathBuf>,
     pub classifier: Option<ClassifierConfig>,
     pub responder: Option<ResponderConfig>,
+    /// A passing fix pull request merges itself after `afterHours` (`automerge.rs`).
+    pub auto_merge: AutoMerge,
     pub notify: Vec<NotifierConfig>,
     /// Resolved secret values, for redaction.
     pub secrets: Vec<String>,
@@ -994,6 +997,21 @@ pub fn build_config(raw: &Value, file: &Path, env: &Env) -> Result<Config> {
         });
     }
 
+    // `false` switches it off; an object tunes it. On by default.
+    let auto_merge = match root.get("autoMerge") {
+        None | Some(Value::Null) | Some(Value::Bool(true)) => AutoMerge::default(),
+        Some(Value::Bool(false)) => AutoMerge { enabled: false, ..AutoMerge::default() },
+        Some(value) => {
+            let m = obj(value, "autoMerge")?;
+            AutoMerge {
+                enabled: true,
+                after_hours: num_of(m, "afterHours", "autoMerge", DEFAULT_AFTER_HOURS)?,
+                except: strs_of(m, "except", "autoMerge", &[])?,
+                token: opt_str(m, "token", "autoMerge")?,
+            }
+        }
+    };
+
     let mut notify = Vec::new();
     if let Some(Value::Array(list)) = root.get("notify") {
         for (i, value) in list.iter().enumerate() {
@@ -1160,6 +1178,7 @@ pub fn build_config(raw: &Value, file: &Path, env: &Env) -> Result<Config> {
         runbooks,
         classifier,
         responder,
+        auto_merge,
         notify,
         secrets,
         secret_env: interpolator.secret_env,
@@ -1314,6 +1333,25 @@ mod tests {
         assert_eq!(test.expect_err("test is not accepted").to_string(), "notify[0].events: 'test' is not urgent, case, report, secrets");
         let NotifierKind::Email { security, to, port, .. } = &config.notify[1].kind else { panic!("email") };
         assert_eq!((*security, to.as_slice(), *port), (EmailSecurity::Tls, &["me@example.com".to_string()][..], 465));
+    }
+
+    #[test]
+    fn auto_merge_is_on_for_24_hours_unless_the_config_says_otherwise() {
+        let merge = |extra: Value| {
+            let mut raw = json!({ "collectors": [{ "type": "host" }] });
+            raw.as_object_mut().expect("an object").extend(extra.as_object().cloned().unwrap_or_default());
+            build(raw, &env(&[("MERGE_TOKEN", "ghp_merge_token")])).map(|c| c.auto_merge)
+        };
+        assert_eq!(merge(json!({})).expect("builds"), AutoMerge::default());
+        assert!(merge(json!({})).expect("builds").enabled && merge(json!({ "autoMerge": true })).expect("builds").enabled);
+        assert!(!merge(json!({ "autoMerge": false })).expect("builds").enabled);
+        let tuned = merge(json!({ "autoMerge": { "afterHours": 48, "except": ["acme/legacy"], "token": "${MERGE_TOKEN}" } })).expect("builds");
+        assert_eq!(
+            (tuned.enabled, tuned.after_hours, tuned.except.as_slice(), tuned.token.as_deref()),
+            (true, 48.0, &["acme/legacy".to_string()][..], Some("ghp_merge_token"))
+        );
+        assert!(merge(json!({ "autoMerge": { "afterHours": 0 } })).expect_err("a wait must be positive").to_string().contains("autoMerge.afterHours"));
+        assert!(merge(json!({ "autoMerge": "yes" })).is_err());
     }
 
     #[test]

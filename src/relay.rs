@@ -404,7 +404,8 @@ fn build_prompt(config: &Config, token: &str, workdir: &Path, at: &str, incoming
     let urgent = if urgent.is_empty() { "none".to_string() } else { urgent.join("\n") };
     let mut prompt = format!(
         "{AGENTS_MD}\n\n## Answering on Telegram\n\nYou are answering the user on Telegram. Do what the message asks under the rules above: merge or close PRs \
-         yourself with gh only when clearly asked, after re-checking the PR is open, mergeable and its checks pass. Here the cvecondor command is the local \
+         yourself with gh only when clearly asked, after re-checking the PR is open, mergeable and its checks pass (a fix PR the watcher has not yet merged \
+         by itself may be merged on request before its 24 hours are up, if it still merges cleanly). Here the cvecondor command is the local \
          `cvecondor` binary on PATH, not the prefix in deployment.md. Answer in one or two short plain lines in {}/reply.md.\n\n## The last urgent lines \
          they were sent\n{urgent}\n\n## A message from the user (Telegram, {at})\n\n{}\n",
         workdir.display(),

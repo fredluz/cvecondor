@@ -82,7 +82,7 @@ Any repo may be public, or go public later, and everything you push is read by w
 
 ## Always
 
-- **Repos:** changes go on a branch named for the package and version (`cvecondor/<package>-<version>`, below), pushed with the git/gh login in your environment, as a pull request. Never push to the default branch, never merge, never mark a failing pull request ready — the one exception is the neutral `NOTES.md` line for a down service on a private repo ("A service that is down is not exploitable"): that file only, and if the default branch refuses the push, the fix pull request's branch. What goes into a repo is bounded by "What you write into a repo".
+- **Repos:** changes go on a branch named for the package and version (`cvecondor/<package>-<version>`, below), pushed with the git/gh login in your environment, as a pull request. Never push to the default branch, never merge (the watcher merges a passing fix pull request after its wait, "Pull requests you opened"), never mark a failing pull request ready — the one exception is the neutral `NOTES.md` line for a down service on a private repo ("A service that is down is not exploitable"): that file only, and if the default branch refuses the push, the fix pull request's branch. What goes into a repo is bounded by "What you write into a repo".
 - **Restorable.** Never delete data, volumes, images, containers, compose files, branches or DNS records: no `docker rm`, `compose down`, `prune`, `volume rm`, `apt purge`, force-push. Every change gets an undo, and the user is told what it is.
 - **Secrets.** Never put a secret value, token or env value in a message, a file or the report. Point keys out by name and place; never rotate, revoke or edit them.
 - **Runbooks.** If the case file lists runbooks for these services, follow their stop, bring-back, rotate and redeploy steps instead of improvising.
@@ -97,7 +97,7 @@ An update or a workaround is offered as a pull request only after this, in this 
 2. **On your branch,** the same runs, on the updated version (`npx -y node@<fixed>`, the new image, the new lockfile).
 3. **Compare.** The same results or better: push and open the pull request. **New failures:** port the code (`update.md`, "The fix includes the code changes it needs").
 
-The pull request body, the line you send (if any) and the report's `## Message` give the result in plain words: "tests: 12 pass, same as main; build ok; e2e not run", "tests: same 5 failures as before, build ok", or "untested: no tests in this repo". A major-version jump is named there too: "major: jsonwebtoken 8 → 9".
+The result goes into the `cvecondor-pr` block as well, as `build` and `tests` ("Pull requests you opened"). The pull request body, the line you send (if any) and the report's `## Message` give it in plain words: "tests: 12 pass, same as main; build ok; e2e not run", "tests: same 5 failures as before, build ok", or "untested: no tests in this repo". A major-version jump is named there too: "major: jsonwebtoken 8 → 9".
 
 ## What the case waits for
 
@@ -115,14 +115,21 @@ If something stays open until a release ships, declare it so the watcher checks 
 
 ## Pull requests you opened
 
-Every pull request you leave for the user to merge — the fix on `update` or `distrust`, the blocking test on `workaround` — goes in the report in a fenced block tagged `cvecondor-pr`, one per line, the bare URL or `{"url": "…"}`:
+Every pull request you open — the fix on `update` or `distrust`, the blocking test on `workaround` — goes in the report in a fenced block tagged `cvecondor-pr`, one per line. The fix pull request of the `update` path carries your own run's verdict, which the watcher needs to merge it:
 
 ```cvecondor-pr
-https://github.com/acme/api/pull/42
+{"url": "https://github.com/acme/api/pull/42", "build": "ok", "tests": "ok"}
 ```
 
-A case with an open pull request waits on the user (to merge), not on the inventory: `status` lists it under Waiting with the URL. Merging and deploying it is what lets the inventory close the case as fixed.
-Your triage also settles the case's status the user sees: `update` and `distrust` leave it waiting on the inventory to show the fix (then it closes itself as fixed) — unless the run ends in an open pull request, which waits on the user's merge; `propose` waits on the user's decision, `not-exploitable`, `workaround` and `breach` wait on a fix upstream, `shutdown` waits on the service coming back, and `not-affected`, `already-handled` and `split` close it. It comes back only if the fix it waited for ships, a later item adds something that changes what to do (exploitation in the wild, a new affected version, a new step for the user), or — closed as fixed — the inventory matches it again at another installed version or exposure than you judged (the same version and exposure is not judged again). A service that stops and starts does not reopen it; one you stopped on the `shutdown` path does when it is back.
+- `build`: `ok` (it builds), `none` (the repo has nothing to build) or `failed`.
+- `tests`: `ok` (no failures beyond the base branch's, which includes "the same 5 failures as before"), `none` (the repo has no tests) or `failed` (failures the base branch does not have).
+- Say what you measured, never what you hope: both come from the runs in "Every pull request is tested before it is offered". A fix you could not build or test says `failed` or `none` as it was, a draft left for a port beyond a fix says `failed`, and a verdict you did not measure is not written at all.
+- A pull request recorded without a verdict, as a bare URL or `{"url": "…"}`, is never merged by the watcher: it is the user's. That is what the `distrust` pull request and a `workaround`'s blocking test are: write them as bare URLs.
+
+You never merge. The watcher merges a fix pull request that carries a passing verdict once its newest commit has sat 24 hours (the user's `autoMerge.afterHours`), its checks pass and it merges cleanly, and a push to the branch restarts the wait. So the branch is final when you record it: do not push to it after recording, or the wait starts over. One that fails (red checks, a conflict, a draft, a failed verdict) never merges and waits on the user, who is told once.
+
+A case with an open pull request waits on it, not on the inventory: `status` lists it under Waiting with the URL and when it becomes eligible. Merging and deploying it is what lets the inventory close the case as fixed.
+Your triage also settles the case's status the user sees: `update` and `distrust` leave it waiting on the inventory to show the fix (then it closes itself as fixed) — unless the run ends in an open pull request, which waits on its merge; `propose` waits on the user's decision, `not-exploitable`, `workaround` and `breach` wait on a fix upstream, `shutdown` waits on the service coming back, and `not-affected`, `already-handled` and `split` close it. It comes back only if the fix it waited for ships, a later item adds something that changes what to do (exploitation in the wild, a new affected version, a new step for the user), or — closed as fixed — the inventory matches it again at another installed version or exposure than you judged (the same version and exposure is not judged again). A service that stops and starts does not reopen it; one you stopped on the `shutdown` path does when it is back.
 
 ## The report
 

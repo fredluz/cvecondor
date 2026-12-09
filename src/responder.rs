@@ -171,7 +171,7 @@ fn triage_line(t: &Triage) -> String {
 /// What the case already has on record, so a run builds on it and does not re-verify it from scratch: a pull request
 /// that already covers this advisory, an earlier report that established the facts. Empty when there is nothing.
 pub fn on_record(c: &Case) -> String {
-    let prs = c.pull_requests.as_deref().unwrap_or_default();
+    let prs = crate::automerge::open_urls(c.pull_requests.as_deref().unwrap_or_default());
     let earlier = c.previous_report.as_deref();
     if prs.is_empty() && earlier.is_none() && c.judged.is_none() {
         return String::new();
@@ -202,7 +202,7 @@ fn earlier_run(record: &ResponseRecord) -> String {
         .filter(|text| !text.starts_with("(the agent wrote no report"))
         .map(|text| message_of(&text))
         .filter(|message| !message.trim().is_empty());
-    let prs = record.prs.as_deref().unwrap_or_default();
+    let prs: Vec<&str> = record.prs.iter().flatten().map(|p| p.url.as_str()).collect();
     if record.error.is_none() && record.triage.is_none() && prs.is_empty() && report.is_none() {
         return String::new();
     }
@@ -828,7 +828,7 @@ impl Job {
         record.finished_at = Some(iso(util::now()));
         record.report = c.report.clone();
         record.waits = Some(parse_waits(&report));
-        record.prs = Some(crate::fixes::parse_prs(&report));
+        record.prs = Some(crate::automerge::parse_prs(&report));
         record.fixed = Some(parse_fixed(&report));
         record.triage = triage.clone();
         if !ok {
