@@ -96,6 +96,12 @@
     // In a container, the claude login: "CLAUDE_CODE_OAUTH_TOKEN": "${CLAUDE_CODE_OAUTH_TOKEN}" (from `claude setup-token`).
   },
 
+  // A passing fix PR merges itself once its newest commit has sat afterHours (a day for a poisoned release to be caught
+  // and pulled): it merges cleanly, its CI checks pass and the responder's run found build and tests no worse than the
+  // base branch's. A push restarts the wait. Failing PRs wait on you, with one urgent line per failing push. On by default;
+  // "autoMerge": false turns it off. The GitHub token needs the permission to merge, or "token" names one that has it.
+  "autoMerge": { "afterHours": 24, "except": ["your-org/legacy-app"] },
+
   // Where urgent things reach you: one short line, only when something is exploitable now or a workaround or stop is
   // under way (events: ["urgent"], the default). Everything else is kept under reports/ and in the inbox, which your
   // agent reads (`cvecondor inbox`). A channel your agent reads can also get "case" (cycle summaries), "report"
