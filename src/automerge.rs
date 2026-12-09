@@ -459,16 +459,21 @@ struct StatusEntry {
 #[derive(Deserialize)]
 struct CombinedStatus {
     #[serde(default)]
+    state: String,
+    #[serde(default)]
+    total_count: usize,
+    #[serde(default)]
     statuses: Vec<StatusEntry>,
 }
 
-/// Every check run and commit status on `sha`: red if any is, pending if any still runs, else passing; none at all
-/// is `None`.
+/// Every check run and commit status on `sha`: red if any is, pending if any still runs (or could not be read in
+/// full), else passing; none at all is `None`. Whatever is not seen never counts as passing.
 fn checks_of(client: &Client, repo: &str, sha: &str) -> Result<Checks> {
     let (mut failing, mut pending, mut seen) = (Vec::new(), false, 0usize);
-    let mut page = 1;
+    let (mut page, mut total) = (1, 0usize);
     loop {
         let runs: CheckRuns = client.get(&format!("{repo}/commits/{sha}/check-runs?per_page=100&page={page}"))?;
+        total = total.max(runs.total_count);
         let got = runs.check_runs.len();
         for run in runs.check_runs {
             seen += 1;
@@ -478,18 +483,24 @@ fn checks_of(client: &Client, repo: &str, sha: &str) -> Result<Checks> {
                 failing.push(run.name);
             }
         }
-        if got == 0 || page * 100 >= runs.total_count || page >= 10 {
+        if got == 0 || seen >= total || page >= 10 {
             break;
         }
         page += 1;
     }
+    // Runs GitHub counts but this did not read (a long list, a short page): wait rather than guess.
+    pending |= seen < total;
+    // The commit statuses by GitHub's own aggregate, which covers every context, not only the first page.
     let status: CombinedStatus = client.get(&format!("{repo}/commits/{sha}/status?per_page=100"))?;
-    for entry in status.statuses {
-        seen += 1;
-        match entry.state.as_str() {
+    if status.total_count > 0 {
+        seen += status.total_count;
+        match status.state.as_str() {
             "success" => {}
             "pending" => pending = true,
-            _ => failing.push(entry.context),
+            _ => {
+                let named: Vec<String> = status.statuses.into_iter().filter(|e| e.state != "success" && e.state != "pending").map(|e| e.context).collect();
+                failing.extend(if named.is_empty() { vec!["a commit status".to_string()] } else { named });
+            }
         }
     }
     Ok(if !failing.is_empty() {
@@ -780,6 +791,42 @@ mod tests {
         assert!(some.allows("acme/api") && !some.allows("Acme/Legacy-shop"));
         assert!(!AutoMerge { enabled: false, ..AutoMerge::default() }.allows("acme/api"));
         assert_eq!(on.wait_ms(), 24 * HOUR);
+    }
+
+    /// GitHub's answers for one commit: check-run pages (a page per entry), and the combined status.
+    fn checks_from(pages: Vec<Value>, status: Value) -> Checks {
+        let fetch = move |req: Request| -> Result<Response> {
+            let body = if req.url.contains("/check-runs") {
+                let page: usize = req.url.rsplit("page=").next().and_then(|p| p.parse().ok()).unwrap_or(1);
+                pages.get(page - 1).cloned().unwrap_or_else(|| json!({ "total_count": 0, "check_runs": [] }))
+            } else {
+                status.clone()
+            };
+            Ok(Response { status: 200, headers: Vec::new(), body: body.to_string().into_bytes() })
+        };
+        let client = Client { fetch: &fetch, base: "https://api.example.test".to_string(), token: "t".to_string() };
+        checks_of(&client, "/repos/acme/api", "abc").expect("reads")
+    }
+
+    fn runs(n: usize, total: usize) -> Value {
+        json!({ "total_count": total, "check_runs": (0..n).map(|i| json!({ "name": format!("job{i}"), "status": "completed", "conclusion": "success" })).collect::<Vec<_>>() })
+    }
+
+    #[test]
+    fn checks_that_were_not_all_read_are_never_taken_as_passing() {
+        let none = json!({ "state": "pending", "total_count": 0, "statuses": [] });
+        assert_eq!(checks_from(vec![runs(100, 100)], none.clone()), Checks::Passing);
+        assert_eq!(checks_from(vec![runs(100, 250), runs(100, 250), runs(50, 250)], none.clone()), Checks::Passing, "pages are followed");
+        assert_eq!(checks_from(vec![runs(100, 250)], none.clone()), Checks::Pending, "a short read waits");
+        assert_eq!(checks_from(vec![json!({ "total_count": 0, "check_runs": [] })], none), Checks::None);
+        // More statuses than one page shows: the aggregate decides, so an unseen red context still blocks.
+        let first_page_green = |state: &str| json!({ "state": state, "total_count": 130, "statuses": [{ "context": "ci/a", "state": "success" }] });
+        assert_eq!(checks_from(vec![runs(1, 1)], first_page_green("failure")), Checks::Failing(vec!["a commit status".to_string()]));
+        assert_eq!(checks_from(vec![runs(1, 1)], first_page_green("pending")), Checks::Pending);
+        assert_eq!(checks_from(vec![runs(1, 1)], first_page_green("success")), Checks::Passing);
+        let named =
+            json!({ "state": "failure", "total_count": 2, "statuses": [{ "context": "ci/a", "state": "success" }, { "context": "ci/b", "state": "error" }] });
+        assert_eq!(checks_from(vec![runs(0, 0)], named), Checks::Failing(vec!["ci/b".to_string()]));
     }
 
     #[test]

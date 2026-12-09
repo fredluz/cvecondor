@@ -2265,11 +2265,17 @@ impl Cycle<'_, '_> {
                     Err(e) => record_error(config, &mut self.summary, &format!("pull request {}", pr.url), &e),
                 }
             }
-            if !looked || c.status() != CaseStatus::Waiting || c.status_reason() == Some(StatusReason::Service) {
+            if !looked || c.status() != CaseStatus::Waiting {
                 continue;
             }
             let (status, reason, detail) = outcome(c);
-            if c.status() != status || c.status_reason() != Some(reason) || c.status_detail() != detail {
+            if c.status_reason() == Some(StatusReason::Service) {
+                // The service hold stays what the user sees; the wait it covers for follows the pull requests, so the
+                // case returns to the right one when the service is back.
+                if c.service_prior.is_some() {
+                    c.service_prior = Some(ServicePrior { status, reason, detail: Some(detail).filter(|d| !d.is_empty()) });
+                }
+            } else if c.status() != status || c.status_reason() != Some(reason) || c.status_detail() != detail {
                 settle(c, status, Some(reason), detail, &self.at);
             }
         }

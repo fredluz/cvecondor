@@ -2162,3 +2162,48 @@ fn a_pull_request_the_user_merged_by_hand_settles_the_case() {
     assert_eq!(pull_request(&h).state, cvecondor::automerge::PrState::Merged);
     assert!(writes(&h).is_empty());
 }
+
+/// A fix PR that merges while its service is down: the case keeps showing the service hold, and when the service is
+/// back it settles on waiting for the inventory, not on a merge that already happened.
+#[test]
+fn a_pull_request_merged_during_a_service_hold_is_what_the_case_returns_to() {
+    let dir = common::TempDir::new("cvecondor-test");
+    let file = dir.path().join("service-state.json");
+    std::fs::write(&file, json!({ "generatedAt": "2026-10-21T08:00:00Z", "containers": api_stopped() }).to_string()).expect("writes the state file");
+    let mut extra = state_config(&file);
+    extra.as_object_mut().expect("an object").extend(claude().as_object().expect("an object").clone());
+    let config = test_config(extra);
+    write_state(&config.state_dir, "inventory.json", &inventory()).expect("writes the inventory");
+    let h = Harness {
+        config,
+        net: shared(Net::new("2026-10-20T00:00:00Z")),
+        rec: recorder(),
+        responded: Arc::default(),
+        runs: Arc::default(),
+        clock: AtomicI64::new(parse_time("2026-10-21T08:00:00Z").expect("a time").as_millisecond()),
+    };
+    h.net(|n| github(n, "aaa", green(), json!({})));
+    h.put_case(api_case(json!({ "state": "handled", "handledBy": "responder", "handledAt": "2026-10-20T10:00:00Z" })));
+    done(
+        &h,
+        "CVE-2026-9",
+        &format!("## Message\nUpdated, fix PR open.\n\n```cvecondor-pr\n{BLOCK_OK}\n```\n"),
+        json!({ "path": "update", "why": "fixed release" }),
+    );
+    h.cycle();
+    let c = &h.cases()["CVE-2026-9"];
+    assert_eq!((c.status(), c.status_reason()), (CaseStatus::Waiting, Some(StatusReason::Service)), "{c:?}");
+    assert_eq!(c.service_prior.as_ref().map(|p| p.reason), Some(StatusReason::Merge), "{c:?}");
+    h.advance(25 * HOUR);
+    std::fs::write(&file, json!({ "generatedAt": "2026-10-22T09:10:00Z", "containers": api_stopped() }).to_string()).expect("writes the state file");
+    h.cycle();
+    assert_eq!(writes(&h).len(), 1, "it merges while the service is down");
+    let c = &h.cases()["CVE-2026-9"];
+    assert_eq!((c.status(), c.status_reason()), (CaseStatus::Waiting, Some(StatusReason::Service)), "the hold stays visible: {c:?}");
+    assert_eq!(c.service_prior.as_ref().map(|p| p.reason), Some(StatusReason::Applied), "the wait it covers for moved on: {c:?}");
+    std::fs::write(&file, json!({ "generatedAt": "2026-10-22T09:15:00Z", "containers": api_running() }).to_string()).expect("writes the state file");
+    h.cycle();
+    let c = &h.cases()["CVE-2026-9"];
+    assert_eq!((c.status(), c.status_reason()), (CaseStatus::Waiting, Some(StatusReason::Applied)), "{c:?}");
+    assert_eq!(h.responded().len(), 0);
+}
