@@ -20,6 +20,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::automerge::{self, PrState, PullRequest};
 use crate::config::{Config, Mode, NotifyEvent, redact};
 use crate::cvelist;
 use crate::feeds::{FeedState, NEWS_SOURCES, NodeIndexEntry, PollOptions, PollResult, ProseItem, SOURCES, SourceDef, poll_sources};
@@ -94,8 +95,10 @@ impl CaseStatus {
 pub enum StatusReason {
     /// A fixed release or advisory change upstream (the `waitingFor` tracking, a watched advisory).
     Upstream,
-    /// The user's decision: a fix PR to merge, a proposal to approve.
+    /// The user's decision: a fix PR that will not merge by itself, a proposal to approve.
     User,
+    /// A fix PR the watcher merges itself once it passes and has sat its wait (`automerge.rs`).
+    Merge,
     /// A stopped service to bring back.
     Service,
     /// The response applied the fix; it closes once the inventory shows the fixed version.
@@ -115,6 +118,7 @@ impl StatusReason {
         match self {
             Self::Upstream => "upstream",
             Self::User => "user",
+            Self::Merge => "merge",
             Self::Service => "service",
             Self::Applied => "applied",
             Self::Watching => "watching",
@@ -128,6 +132,7 @@ impl StatusReason {
         match self {
             Self::Upstream => "a fixed release upstream",
             Self::User => "your decision",
+            Self::Merge => "its fix pull request to merge itself",
             Self::Service => "a stopped service to bring back",
             Self::Applied => "the inventory to show the fix",
             Self::Watching => "a worse signal or a fix",
@@ -246,10 +251,11 @@ pub struct Case {
     /// The case whose fixed releases opened this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split_from: Option<String>,
-    /// Pull requests the responder opened and left for the user to merge (a `cvecondor-pr` report block).
-    /// While one is open the case waits on the user, not on the inventory.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pull_requests: Option<Vec<String>>,
+    /// Pull requests the responder opened (a `cvecondor-pr` report block) and what the watcher knows of each. While
+    /// one is open the case waits on it, not on the inventory: it merges itself once it passes and has sat its wait,
+    /// or waits on the user (`automerge.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "automerge::lenient")]
+    pub pull_requests: Option<Vec<PullRequest>>,
     /// The lifecycle for the user: `open` (the responder still has work), `waiting` (something outside must
     /// happen, `status_reason` says what), `closed` (nothing left). Missing on state files from before case
     /// states: `Case::status` derives it and a cycle writes it back.
@@ -353,8 +359,8 @@ impl Case {
 }
 
 /// The status the responder's triage leaves a case in: the path's outcome, with its reason. Open pull
-/// requests make any waiting path wait on the user's merge instead.
-fn settled(triage: &Triage, prs: &[String]) -> (CaseStatus, Option<StatusReason>, String) {
+/// requests make any waiting path wait on their merge instead.
+fn settled(triage: &Triage, prs: &[PullRequest]) -> (CaseStatus, Option<StatusReason>, String) {
     let (status, reason, detail) = match triage.path {
         TriagePath::Update | TriagePath::Distrust => (CaseStatus::Waiting, StatusReason::Applied, "the inventory to show the fix".to_string()),
         TriagePath::Propose => (CaseStatus::Waiting, StatusReason::User, "your decision".to_string()),
@@ -364,8 +370,10 @@ fn settled(triage: &Triage, prs: &[String]) -> (CaseStatus, Option<StatusReason>
         TriagePath::Shutdown => (CaseStatus::Waiting, StatusReason::Service, "the service to come back".to_string()),
         TriagePath::NotAffected | TriagePath::AlreadyHandled | TriagePath::Split => (CaseStatus::Closed, StatusReason::NotApplicable, triage.why.clone()),
     };
-    if status == CaseStatus::Waiting && !prs.is_empty() {
-        return (CaseStatus::Waiting, Some(StatusReason::User), crate::fixes::prs_detail(prs));
+    if status == CaseStatus::Waiting
+        && let Some((reason, detail)) = automerge::waiting_on(prs)
+    {
+        return (CaseStatus::Waiting, Some(reason), detail);
     }
     (status, Some(reason), detail)
 }
@@ -442,9 +450,9 @@ pub struct ResponseRecord {
     pub report: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waits: Option<Vec<FixWait>>,
-    /// Pull requests its report opened for the user to merge (a `cvecondor-pr` block).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prs: Option<Vec<String>>,
+    /// Pull requests its report opened, with the verdict it recorded for each (a `cvecondor-pr` block).
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "automerge::lenient")]
+    pub prs: Option<Vec<PullRequest>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub triage: Option<Triage>,
     /// The fixed releases its report names (a `<NAME>-fixed` block).
@@ -611,18 +619,21 @@ fn merge_waits(a: Option<&[FixWait]>, b: &[FixWait]) -> Vec<FixWait> {
 /// the merge); with no triage on record, the pull requests, the tracked fixes, or just the watching.
 fn outcome(c: &Case) -> (CaseStatus, StatusReason, String) {
     let prs = c.pull_requests.as_deref().unwrap_or_default();
-    let (status, reason, detail) = match &c.triage {
-        Some(triage) => {
+    let (status, reason, detail) = match (&c.triage, automerge::waiting_on(prs)) {
+        (Some(triage), _) => {
             let (status, reason, detail) = settled(triage, prs);
             (status, reason.unwrap_or(StatusReason::Watching), detail)
         }
-        None if !prs.is_empty() => (CaseStatus::Waiting, StatusReason::User, crate::fixes::prs_detail(prs)),
-        None if c.waiting_for.as_deref().is_some_and(|w| !w.is_empty()) => (
+        (None, Some((reason, detail))) => (CaseStatus::Waiting, reason, detail),
+        (None, None) if prs.iter().any(|p| p.state == PrState::Merged) => {
+            (CaseStatus::Waiting, StatusReason::Applied, "the inventory to show the fix".to_string())
+        }
+        (None, None) if c.waiting_for.as_deref().is_some_and(|w| !w.is_empty()) => (
             CaseStatus::Waiting,
             StatusReason::Upstream,
             format!("a fixed release upstream ({})", c.waiting_for.iter().flatten().map(describe_wait).collect::<Vec<_>>().join("; ")),
         ),
-        None => (CaseStatus::Waiting, StatusReason::Watching, "its response is on record".to_string()),
+        (None, None) => (CaseStatus::Waiting, StatusReason::Watching, "its response is on record".to_string()),
     };
     (status, reason, detail)
 }
@@ -661,9 +672,11 @@ pub fn merge_responses(dir: &Path, cases: &mut IndexMap<String, Case>, at: &str)
         }
         if let Some(prs) = record.prs.as_deref().filter(|p| !p.is_empty()) {
             let known = c.pull_requests.get_or_insert_with(Vec::new);
-            for url in prs {
-                if !known.contains(url) {
-                    known.push(url.clone());
+            for pr in prs {
+                match known.iter_mut().find(|k| k.url == pr.url) {
+                    // A later run's verdict replaces the earlier one.
+                    Some(k) => k.verdict = pr.verdict.or(k.verdict),
+                    None => known.push(pr.clone()),
                 }
             }
         }
@@ -1250,6 +1263,9 @@ struct Cycle<'a, 'b> {
     queried: IndexSet<String>,
 }
 
+/// How often a fix pull request is looked at: its checks and merge state change slowly, and each look is a few GitHub calls.
+const PR_CHECK_MINUTES: i64 = 10;
+
 /// One watch cycle. `run_cycle` does not lock: callers hold `state::with_lock(dir, "cycle", …)`.
 pub fn run_cycle(config: &Config, deps: &CycleDeps) -> Result<CycleSummary> {
     let started = Instant::now();
@@ -1338,6 +1354,7 @@ pub fn run_cycle(config: &Config, deps: &CycleDeps) -> Result<CycleSummary> {
     cy.vendor_phase(&poll, &vendors, &rotation);
     cy.fix_phase();
     cy.releases_phase();
+    cy.merge_phase();
     cy.reconcile();
     cy.group_by_place();
     cy.dispatch()?;
@@ -2206,6 +2223,55 @@ impl Cycle<'_, '_> {
             c.high_signal = Some(is_set(&item.vendor));
             c.at_risk = Some(rotation_for(vendor, inventory, rotation));
             self.open(c);
+        }
+    }
+
+    /// Fix pull requests still open: each is looked at (at most every `PR_CHECK_MINUTES`) and merged, waited on or
+    /// failed (`automerge::evaluate`). A failing head is told once, as an urgent line; a successful merge is not
+    /// told, the case report says it.
+    fn merge_phase(&mut self) {
+        let config = self.config;
+        let open = |c: &Case| c.status() != CaseStatus::Closed && c.pull_requests.as_deref().is_some_and(|prs| prs.iter().any(|p| p.state == PrState::Open));
+        let keys: Vec<String> = self.cases.values().filter(|c| open(c)).map(|c| c.key.clone()).collect();
+        for key in keys {
+            let Some(c) = self.cases.get_mut(&key) else { continue };
+            let report = c.report.clone();
+            let Some(prs) = c.pull_requests.as_mut() else { continue };
+            let mut looked = false;
+            for pr in prs.iter_mut().filter(|p| p.state == PrState::Open) {
+                let recent =
+                    pr.checked_at.as_deref().and_then(parse_time).is_some_and(|t| self.now.as_millisecond() - t.as_millisecond() < PR_CHECK_MINUTES * 60_000);
+                if recent {
+                    continue;
+                }
+                looked = true;
+                match automerge::evaluate(self.deps.fetch, &config.auto_merge, &config.collectors, pr, self.now, false).map(|seen| seen.alert) {
+                    Ok(None) => {}
+                    Ok(Some(alert)) => {
+                        let notice = Notice {
+                            event: NotifyEvent::Urgent,
+                            title: redact(config, &format!("fix pull request {} will not merge itself: {}", pr.short(), alert.reason)),
+                            text: String::new(),
+                            key: Some(key.clone()),
+                            severity: None,
+                            urls: Some(vec![pr.url.clone()]),
+                            report_path: report.clone(),
+                        };
+                        match send(&self.deps.notify, &notice) {
+                            Ok(()) => pr.alerted_head = Some(alert.head),
+                            Err(e) => record_error(config, &mut self.summary, &format!("pull request notice {}", pr.url), &e),
+                        }
+                    }
+                    Err(e) => record_error(config, &mut self.summary, &format!("pull request {}", pr.url), &e),
+                }
+            }
+            if !looked || c.status() != CaseStatus::Waiting || c.status_reason() == Some(StatusReason::Service) {
+                continue;
+            }
+            let (status, reason, detail) = outcome(c);
+            if c.status() != status || c.status_reason() != Some(reason) || c.status_detail() != detail {
+                settle(c, status, Some(reason), detail, &self.at);
+            }
         }
     }
 

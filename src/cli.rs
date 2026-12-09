@@ -77,10 +77,13 @@ Usage: {NAME} <command> [--config FILE]
   record KEY --file REPORT
                       record a case you handled yourself: its report, the cvecondor-wait block (what it waits for) and the
                       cvecondor-fixed block (fixed releases per component: one case per place follows) and any
-                      cvecondor-pr block (pull requests to merge: the case waits on the user for them)
+                      cvecondor-pr block (fix pull requests, with the build and test verdict: they merge themselves when they pass)
   follow [--once | --test] [--config FILE]
                       on your own machine: each urgent line from the watcher opens a session of your agent
                       (reads follow.json, not the watcher's config); --once polls once, --test sends a test line
+  pr-check URL [--build ok|none|failed --tests ok|none|failed]
+                      what the automatic merge would do with a fix pull request right now, read-only, the age not counted;
+                      --build and --tests stand for the verdict its responder run recorded (without them: no verdict)
   close KEY [--note T]
                       close a case you want nothing more about (dismissed; it never reopens on its own)
 
@@ -370,7 +373,7 @@ fn record_report(config: &Config, key: Option<&str>, file: Option<&str>) -> Resu
         fs::DirBuilder::new().recursive(true).mode(0o700).create(dir.join("reports"))?;
         write_file_atomic(Path::new(&report), &format!("{}\n", text.trim_end()))?;
         let waits = parse_waits(&text);
-        let prs = crate::fixes::parse_prs(&text);
+        let prs = crate::automerge::parse_prs(&text);
         let fixed = parse_fixed(&text);
         let record = ResponseRecord {
             key: key.clone(),
@@ -401,7 +404,7 @@ fn record_report(config: &Config, key: Option<&str>, file: Option<&str>) -> Resu
         Ok(format!(
             "Recorded {key}. Report: {report}\nFrom your report: {}; {}\nThe watcher now checks {} wait(s): {}\nFixed releases (the next cycle opens a case per place from them): {}",
             or(describe(&waits), "no cvecondor-wait block"),
-            or(prs.join(", "), "no cvecondor-pr block"),
+            or(prs.iter().map(|p| p.url.as_str()).collect::<Vec<_>>().join(", "), "no cvecondor-pr block"),
             tracked.len(),
             or(describe(tracked), "none"),
             or(fixed.iter().map(FixedRelease::describe).collect::<Vec<_>>().join("; "), "no cvecondor-fixed block")
@@ -409,6 +412,26 @@ fn record_report(config: &Config, key: Option<&str>, file: Option<&str>) -> Resu
     })
     .transpose()?;
     Ok(done.unwrap_or_else(|| "A cycle is running; try again in a minute.".to_string()))
+}
+
+/// What the automatic merge would do with one pull request now: everything is read, nothing is merged.
+fn check_pr(config: &Config, url: Option<&str>, build: Option<&str>, tests: Option<&str>) -> Result<String> {
+    use crate::automerge::{PrState, PullRequest, Step, Verdict};
+    let Some(url) = url else { bail!("URL: the pull request, https://github.com/<owner>/<name>/pull/<N>") };
+    let step = |name: &str, word: Option<&str>| -> Result<Option<Step>> {
+        word.map(|w| Step::parse(w).ok_or_else(|| anyhow!("--{name}: expected ok, none or failed"))).transpose()
+    };
+    let verdict = step("build", build)?.zip(step("tests", tests)?).map(|(build, tests)| Verdict { build, tests });
+    let mut pr = PullRequest { verdict, ..PullRequest::new(url) };
+    let seen = crate::automerge::evaluate(&crate::http::Net, &config.auto_merge, &config.collectors, &mut pr, util::now(), true)?;
+    let what = match (pr.state, &seen.decision, &pr.blocked) {
+        (PrState::Merged, ..) => "is already merged".to_string(),
+        (PrState::Closed, ..) => "is closed without a merge".to_string(),
+        (_, Some(decision), _) => format!("{} (the age is not counted: a head's wait starts when the watcher first sees it)", decision.describe()),
+        (_, None, Some(why)) => format!("would be left to you: {why}"),
+        (_, None, None) => "was not looked at".to_string(),
+    };
+    Ok(format!("{} {what}.", pr.short()))
 }
 
 /// Closes a case the user dismissed: nothing more is asked of anyone for it, and the watcher never reopens it on
@@ -569,6 +592,15 @@ pub(crate) fn classifier_text(config: &Config) -> String {
     }
 }
 
+pub(crate) fn auto_merge_text(config: &Config) -> String {
+    let a = &config.auto_merge;
+    if !a.enabled {
+        return "off (fix pull requests wait for you)".to_string();
+    }
+    let except = if a.except.is_empty() { String::new() } else { format!(", except {}", a.except.join(", ")) };
+    format!("a passing fix pull request merges itself once its newest commit has sat {} h{except}", a.after_hours)
+}
+
 pub(crate) fn responder_text(config: &Config) -> String {
     match &config.responder {
         Some(r) => format!(
@@ -633,6 +665,7 @@ fn status(config: &Config, show_closed: bool) -> Result<String> {
     let mut lines = vec![
         format!("{NAME} {VERSION}. Config {}; state {}", config.file.display(), dir.display()),
         format!("Classifier: {classifier}. Responder: {responder}"),
+        format!("Auto-merge: {}", auto_merge_text(config)),
         format!("Rotation map: {rotation}. Runbooks: {runbooks}"),
         format!(
             "Last cycle: {}",
@@ -1129,6 +1162,8 @@ struct Opts {
     source: Option<String>,
     file: Option<String>,
     only: Option<String>,
+    build: Option<String>,
+    tests: Option<String>,
     respond: bool,
     inventory: Option<String>,
     no_wait: bool,
@@ -1160,6 +1195,8 @@ fn parse_args(args: Vec<OsString>) -> Result<(Opts, Vec<String>)> {
             Long("source") => opts.source = Some(parser.value()?.string()?),
             Long("file") => opts.file = Some(parser.value()?.string()?),
             Long("only") => opts.only = Some(parser.value()?.string()?),
+            Long("build") => opts.build = Some(parser.value()?.string()?),
+            Long("tests") => opts.tests = Some(parser.value()?.string()?),
             Long("inventory") => opts.inventory = Some(parser.value()?.string()?),
             Long("mode") => opts.mode = Some(parser.value()?.string()?),
             Long("respond") => opts.respond = true,
@@ -1335,6 +1372,7 @@ fn run(args: Vec<OsString>) -> Result<i32> {
         "replay" => say(&replay(&config, &opts)?),
         "respond" => say(&respond_now(&config, positionals.get(1).map(String::as_str), opts.mode.as_deref())?),
         "record" => say(&record_report(&config, positionals.get(1).map(String::as_str), opts.file.as_deref())?),
+        "pr-check" => say(&check_pr(&config, positionals.get(1).map(String::as_str), opts.build.as_deref(), opts.tests.as_deref())?),
         "close" => say(&close_case(&config, positionals.get(1).map(String::as_str), opts.note.as_deref())?),
         _ => {
             say(&help());

@@ -4,6 +4,7 @@
 //! cvecondor: watches public vulnerability feeds and vendor incidents against
 //! what you run, and hands each likely hit to your own agent CLI.
 
+pub mod automerge;
 pub mod cli;
 pub mod config;
 pub mod cvelist;

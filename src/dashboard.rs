@@ -196,7 +196,14 @@ impl Page<'_> {
             let path = serde_json::to_value(t.path).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
             done.push(self.t(&format!("{path}: {}", t.why)));
         }
-        done.extend(c.pull_requests.iter().flatten().map(|pr| format!("pull request {}", self.link(pr))));
+        done.extend(c.pull_requests.iter().flatten().map(|pr| {
+            let state = match pr.state {
+                crate::automerge::PrState::Open => "",
+                crate::automerge::PrState::Merged => " (merged)",
+                crate::automerge::PrState::Closed => " (closed)",
+            };
+            format!("pull request {}{state}", self.link(&pr.url))
+        }));
         if let Some(report) = c.report.as_deref().filter(|r| !r.is_empty()) {
             done.push(format!("report {}", self.code(report)));
         }

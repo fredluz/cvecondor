@@ -504,7 +504,7 @@ fn a_run_for_a_case_a_pull_request_already_covers_is_told_to_build_on_it() {
     assert!(!prompt.contains("\n## Already on record for this case\n"), "a first run has nothing on record");
 
     let covered = Case {
-        pull_requests: Some(vec!["https://github.com/acme/api/pull/42".to_string()]),
+        pull_requests: Some(vec![cvecondor::automerge::PullRequest::new("https://github.com/acme/api/pull/42")]),
         previous_report: Some("/data/reports/earlier.md".to_string()),
         ..plain
     };
