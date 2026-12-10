@@ -57,6 +57,8 @@ Once the token exists, `cvecondor inventory` reads the repos, and `inventory.jso
 
 From this, write down for the summary: what is actually deployed and where, and which deployments look dead. Dead means no deploy in months, a failing or empty URL, or a project nobody's repo deploys anymore. **Point those out; don't touch them.** If you can't tell where something runs (no deployments, no platform CLI), say so and say what would tell you.
 
+**A service that is down or not deployed gets no agent work.** CVECondor does not triage, fix, open a pull request or merge for a repo whose service it knows is stopped or not deployed (no tokens spent on code nothing runs): it records the match, the case waits on the service, any fix pull request already open is closed (no comment, the branch stays), and when the service runs again the case gets one catch-up run. It knows from the `service-state` file a job on the host writes (`deploy/service-state.sh`) and from the `services` list in the config; with neither, every repo counts as running. So tell them which repos you found dead or never deployed, and for a repo whose service runs somewhere the watcher can't see (a platform, another host) add `{ "repo": "owner/name", "running": true }` to `services`, so it is not mistaken for down.
+
 **Their servers.** If they reach a VPS (`~/.ssh/config` hosts, or they tell you), look with their access, read-only:
 - the OS (`cat /etc/os-release`);
 - `docker ps -a --format '{{.Names}} {{.Image}} {{.Status}}'`;
@@ -328,5 +330,5 @@ Then tell the user, briefly:
 - the baseline (critical/high per service);
 - secrets to move or rotate;
 - dead deployments worth shutting down;
-- what the responder does on its own: it updates when a fix exists (except in `updateExcept`; a passing fix PR merges itself once every release it moves to is as old as the release age they confirmed, 24 hours by default, and a failing one waits for them; you merge one earlier only when they tell you to), and it works around exploitable problems or stops a service only in `actOn`; on a server, only through the act account if they set it up; everything else it only proposes;
+- what the responder does on its own: it updates when a fix exists (except in `updateExcept`; a passing fix PR merges itself once every release it moves to is as old as the release age they confirmed, 24 hours by default, and a failing one waits for them; you merge one earlier only when they tell you to), and it works around exploitable problems or stops a service only in `actOn`; on a server, only through the act account if they set it up; everything else it only proposes; it does no work at all for a service that is down or not deployed, until it runs again;
 - what isn't covered.
