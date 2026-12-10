@@ -202,10 +202,10 @@ The watcher does not take the responder's word for which versions it moved to. F
 |---|---|
 | npm, PyPI, crates.io, RubyGems, Packagist | the registry's own record of the version (npm `time`, PyPI's earliest upload, crates.io and RubyGems `created_at`, Packagist `time`) |
 | Go modules | the module proxy's `.info` time |
-| Images on Docker Hub, quay.io | the tag's last push (a tag pushed again is read again at each look) |
+| Images on Docker Hub, quay.io | the tag's last push (a tag pushed again is read again at each look); an image pinned by digest is dated only while the tag still points at that digest |
 | Node (`.nvmrc` and the like), by exact version | the release day on nodejs.org, counted to the end of that day |
 
-Not read, and so held: other registries (an image on ghcr.io or a private registry, Maven, NuGet, Gradle), other runtimes' version files, an image pinned by digest alone, and a runtime named by its line (`22`) rather than a release. Lookups are kept: what a head changes is read once, a publish time that is known is not asked for again, and a package several pull requests move to is asked about once per cycle. `cvecondor pr-check URL` prints the versions it found with their publish times and the decision, without merging anything.
+Not read, and so held: other registries (an image on ghcr.io or a private registry, Maven, NuGet, Gradle), other runtimes' version files, an image pinned by digest alone, an image named by a variable the file gives no value, and a runtime named by its line (`22`) rather than a release. Lookups are kept: what a head changes is read once, a publish time that is known is not asked for again, and a package several pull requests move to is asked about once per cycle. `cvecondor pr-check URL` prints the versions it found with their publish times and the decision, without merging anything.
 
 What must be true: the GitHub token the watcher uses for the repo (the `github` collector's, or `autoMerge.token`) has write permission on Contents and Pull requests, and read on Checks and Commit statuses, for the repos concerned; without it a passing pull request fails with that reason, told once. The repo's own branch rules still apply: a pull request that needs a review GitHub will not skip is told as failed, not forced. When you tell the agent in charge to merge a pull request (in a chat, or by replying to an urgent line), it merges even when a release it moves to is younger than that, if it still merges cleanly: that is your call.
 

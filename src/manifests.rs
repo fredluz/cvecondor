@@ -360,9 +360,15 @@ fn substitute(text: &str, vars: &HashMap<String, String>) -> Option<String> {
 }
 
 fn dockerfile_images(text: &str) -> Vec<String> {
+    dockerfile_scan(text).0
+}
+
+/// The images a Dockerfile builds on, and the references it names that a variable with no value leaves unknowable.
+fn dockerfile_scan(text: &str) -> (Vec<String>, Vec<String>) {
     let mut args: HashMap<String, String> = HashMap::new();
     let mut stages: HashSet<String> = HashSet::new();
     let mut images = Vec::new();
+    let mut unresolved = Vec::new();
     let mut staged = false;
     let joined = re!(r"\\[ \t]*\r?\n").replace_all(text, " ");
     for raw in split_lines(&joined) {
@@ -383,12 +389,14 @@ fn dockerfile_images(text: &str) -> Vec<String> {
         let Some(from) = re!(r"(?i)^FROM\s+([^\n\r\u{2028}\u{2029}]+)$").captures(line) else { continue };
         staged = true;
         let words: Vec<&str> = from[1].split_whitespace().filter(|word| !word.starts_with("--")).collect();
-        let image = substitute(words.first().copied().unwrap_or(""), &args);
-        if let Some(image) = image
-            && !image.is_empty()
-            && !stages.contains(&image.to_lowercase())
-        {
-            images.push(image);
+        let first = words.first().copied().unwrap_or("");
+        match substitute(first, &args) {
+            Some(image) => {
+                if !image.is_empty() && !stages.contains(&image.to_lowercase()) {
+                    images.push(image);
+                }
+            }
+            None => unresolved.push(first.to_string()),
         }
         if words.get(1).is_some_and(|w| w.eq_ignore_ascii_case("as"))
             && let Some(stage) = words.get(2)
@@ -396,11 +404,16 @@ fn dockerfile_images(text: &str) -> Vec<String> {
             stages.insert(stage.to_lowercase());
         }
     }
-    images
+    (images, unresolved)
 }
 
 fn compose_images(text: &str) -> Vec<String> {
+    compose_scan(text).0
+}
+
+fn compose_scan(text: &str) -> (Vec<String>, Vec<String>) {
     let mut images = Vec::new();
+    let mut unresolved = Vec::new();
     // JS `(['"]?)([^'"\s#]+)\1`: an optional quote that must close after the name. Backreferences don't exist here: check the closer.
     for m in jsre!(r#"(?m)^\s*image:\s*(['"]?)([^'"\s#]+)"#).captures_iter(text) {
         let quote = &m[1];
@@ -408,13 +421,16 @@ fn compose_images(text: &str) -> Vec<String> {
         if !quote.is_empty() && !text[name.end()..].starts_with(quote) {
             continue;
         }
-        if let Some(image) = substitute(name.as_str(), &HashMap::new())
-            && !image.is_empty()
-        {
-            images.push(image);
+        match substitute(name.as_str(), &HashMap::new()) {
+            Some(image) => {
+                if !image.is_empty() {
+                    images.push(image);
+                }
+            }
+            None => unresolved.push(name.as_str().to_string()),
         }
     }
-    images
+    (images, unresolved)
 }
 
 fn runtime_image(repository: &str) -> Option<&'static str> {
@@ -685,6 +701,19 @@ pub fn image_references(path: &str, text: &str) -> Option<Vec<String>> {
         Some(FileType::Dockerfile) => Some(dockerfile_images(text)),
         Some(FileType::Compose) => Some(compose_images(text)),
         _ => None,
+    }
+}
+
+/// The references a Dockerfile or compose file names that cannot be resolved (a variable with no value in the file):
+/// what image they stand for is decided where the file is used. Empty for any other file.
+pub fn unresolved_image_references(path: &str, text: &str) -> Vec<String> {
+    if is_vendored(path) {
+        return Vec::new();
+    }
+    match file_type(path) {
+        Some(FileType::Dockerfile) => dockerfile_scan(text).1,
+        Some(FileType::Compose) => compose_scan(text).1,
+        _ => Vec::new(),
     }
 }
 

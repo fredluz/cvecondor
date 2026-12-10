@@ -28,7 +28,7 @@ use serde_json::Value;
 use crate::automerge::Client;
 use crate::fixes::encode_uri_component;
 use crate::http::{Fetch, Request};
-use crate::manifests::{RepoFindingKind, image_references, names_images, names_versions, parse_repo_file};
+use crate::manifests::{RepoFindingKind, image_references, names_images, names_versions, parse_repo_file, unresolved_image_references};
 use crate::name::USER_AGENT;
 use crate::util::{iso, parse_time};
 
@@ -59,6 +59,9 @@ pub struct Release {
     pub source: String,
     pub name: String,
     pub version: String,
+    /// An image pinned by digest: the digest is part of what the pull request moves to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
     /// When the registry says it was published.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub published_at: Option<String>,
@@ -69,7 +72,7 @@ pub struct Release {
 
 impl Release {
     fn bare(kind: Kind, source: &str, name: &str, version: &str) -> Self {
-        Self { kind, source: source.to_string(), name: name.to_string(), version: version.to_string(), published_at: None, unread: None }
+        Self { kind, source: source.to_string(), name: name.to_string(), version: version.to_string(), digest: None, published_at: None, unread: None }
     }
 
     fn unreadable(kind: Kind, name: &str, version: &str, why: impl Into<String>) -> Self {
@@ -81,8 +84,11 @@ impl Release {
         match self.kind {
             Kind::Package => format!("{} {} {}", self.source, self.name, self.version),
             Kind::Image if self.version.is_empty() => format!("image {}", self.name),
-            Kind::Image if self.source.is_empty() || self.source == "docker.io" => format!("image {}:{}", self.name, self.version),
-            Kind::Image => format!("image {}/{}:{}", self.source, self.name, self.version),
+            Kind::Image => {
+                let registry = if self.source.is_empty() || self.source == "docker.io" { String::new() } else { format!("{}/", self.source) };
+                let digest = self.digest.as_deref().map_or_else(String::new, |d| format!("@{}", d.chars().take(19).collect::<String>()));
+                format!("image {registry}{}:{}{digest}", self.name, self.version)
+            }
             Kind::Runtime => format!("{} {}", self.name, self.version),
             Kind::File => self.name.clone(),
         }
@@ -198,9 +204,14 @@ fn versions_in(path: &str, text: &str, siblings: &[String]) -> BTreeSet<Release>
                 continue;
             }
             out.insert(match parse_image(&reference) {
-                Ok(image) => Release::bare(Kind::Image, &image.registry, &image.repo, &image.tag),
+                Ok(image) => Release { digest: image.digest, ..Release::bare(Kind::Image, &image.registry, &image.repo, &image.tag) },
                 Err(why) => Release::unreadable(Kind::Image, reference.trim(), "", why),
             });
+        }
+        // A reference a variable with no value leaves unknowable stands for whatever is chosen where the file is
+        // used: a change to one cannot be aged.
+        for reference in unresolved_image_references(path, text) {
+            out.insert(Release::unreadable(Kind::Image, reference.trim(), "", "the image is named by a variable the file does not give a value"));
         }
         return out;
     }
@@ -277,20 +288,21 @@ enum Answer {
     No(String),
 }
 
-/// One image reference: its registry, repository there and tag.
+/// One image reference: its registry, repository there, tag, and the digest it is pinned to, if any.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ImageRef {
     pub registry: String,
     pub repo: String,
     pub tag: String,
+    pub digest: Option<String>,
 }
 
-/// `node:22-alpine`, `grafana/grafana:11`, `quay.io/org/app:1.2@sha256:…`. A tag is needed to read a time from: a
-/// digest alone may no longer be what the tag points at.
+/// `node:22-alpine`, `grafana/grafana:11`, `quay.io/org/app:1.2@sha256:…`. A tag is needed to read a time from, and a
+/// digest that is given must be what the tag points at now for that time to be its own.
 pub fn parse_image(reference: &str) -> std::result::Result<ImageRef, String> {
     let (name, digest) = match reference.split_once('@') {
-        Some((name, _)) => (name.trim(), true),
-        None => (reference.trim(), false),
+        Some((name, digest)) => (name.trim(), Some(digest.trim().to_string()).filter(|d| !d.is_empty())),
+        None => (reference.trim(), None),
     };
     let colon = name.rfind(':').filter(|c| name.rfind('/').is_none_or(|slash| *c > slash));
     let (path, tag) = match colon {
@@ -299,7 +311,7 @@ pub fn parse_image(reference: &str) -> std::result::Result<ImageRef, String> {
     };
     let tag = match tag {
         Some(tag) if !tag.is_empty() => tag.to_string(),
-        _ if digest => return Err("it is pinned by digest alone, with no tag to read a publish time for".to_string()),
+        _ if digest.is_some() => return Err("it is pinned by digest alone, with no tag to read a publish time for".to_string()),
         _ => "latest".to_string(),
     };
     let mut parts: Vec<String> = path.to_lowercase().split('/').map(str::to_string).collect();
@@ -314,7 +326,7 @@ pub fn parse_image(reference: &str) -> std::result::Result<ImageRef, String> {
     if parts.iter().any(String::is_empty) {
         return Err("it is not an image reference that can be read".to_string());
     }
-    Ok(ImageRef { registry, repo: parts.join("/"), tag })
+    Ok(ImageRef { registry, repo: parts.join("/"), tag, digest })
 }
 
 /// Go's module proxy writes each capital letter as `!` and the lower-case letter.
@@ -475,7 +487,12 @@ impl<'a> Registries<'a> {
         let enc = encode_uri_component(name);
         match release.kind {
             Kind::File => Ok(Lookup::Unknown(release.unread.clone().unwrap_or_else(|| "it could not be read".to_string()))),
-            Kind::Image => self.image(&ImageRef { registry: release.source.clone(), repo: release.name.clone(), tag: release.version.clone() }),
+            Kind::Image => self.image(&ImageRef {
+                registry: release.source.clone(),
+                repo: release.name.clone(),
+                tag: release.version.clone(),
+                digest: release.digest.clone(),
+            }),
             Kind::Runtime => {
                 if release.source != "node" {
                     return Ok(Lookup::Unknown(format!("publish times are not read for {}", release.source)));
@@ -523,13 +540,29 @@ impl<'a> Registries<'a> {
         }
     }
 
-    /// When an image tag was last pushed: Docker Hub and quay.io. Another registry's answer is unread.
+    /// When an image tag was last pushed: Docker Hub and quay.io. Another registry's answer is unread. An image
+    /// pinned by a digest is only read when the tag still points at that digest.
     pub fn image(&self, image: &ImageRef) -> Result<Lookup> {
+        let moved = || {
+            Lookup::Unknown(
+                "the tag no longer points at the pinned digest (or the registry does not name it), so its publish time is not the digest's".to_string(),
+            )
+        };
         match image.registry.as_str() {
             "docker.io" => {
                 let repo = if image.repo.contains('/') { image.repo.clone() } else { format!("library/{}", image.repo) };
-                self.json_at(&format!("https://hub.docker.com/v2/repositories/{repo}/tags/{}", encode_uri_component(&image.tag)), |d| {
-                    d.get("tag_last_pushed").or_else(|| d.get("last_updated"))?.as_str().map(str::to_string)
+                let url = format!("https://hub.docker.com/v2/repositories/{repo}/tags/{}", encode_uri_component(&image.tag));
+                Ok(match self.ask(&url)? {
+                    Answer::Json(d) => {
+                        if image.digest.as_deref().is_some_and(|pinned| d.get("digest").and_then(Value::as_str) != Some(pinned)) {
+                            return Ok(moved());
+                        }
+                        match d.get("tag_last_pushed").or_else(|| d.get("last_updated")).and_then(Value::as_str) {
+                            Some(at) => time_of(at),
+                            None => Lookup::Unknown("the registry's answer has no publish time".to_string()),
+                        }
+                    }
+                    Answer::No(why) => Lookup::Unknown(why),
                 })
             }
             "quay.io" => {
@@ -542,10 +575,18 @@ impl<'a> Registries<'a> {
                             .into_iter()
                             .flatten()
                             .filter(|t| t.get("name").and_then(Value::as_str) == Some(image.tag.as_str()))
-                            .filter_map(|t| t.get("start_ts").and_then(Value::as_i64))
-                            .max();
-                        match newest.and_then(|s| Timestamp::from_second(s).ok()) {
-                            Some(at) => Lookup::At(at),
+                            .filter_map(|t| Some((t.get("start_ts").and_then(Value::as_i64)?, t)))
+                            .max_by_key(|(at, _)| *at);
+                        match newest {
+                            Some((start, tag)) => {
+                                if image.digest.as_deref().is_some_and(|pinned| tag.get("manifest_digest").and_then(Value::as_str) != Some(pinned)) {
+                                    return Ok(moved());
+                                }
+                                match Timestamp::from_second(start) {
+                                    Ok(at) => Lookup::At(at),
+                                    Err(_) => Lookup::Unknown("quay.io's publish time is out of range".to_string()),
+                                }
+                            }
                             None => Lookup::Unknown("quay.io has no such tag".to_string()),
                         }
                     }
@@ -640,6 +681,42 @@ mod tests {
     #[test]
     fn go_modules_are_escaped_for_the_proxy() {
         assert_eq!(escape_module("github.com/BurntSushi/toml"), "github.com/!burnt!sushi/toml");
+    }
+
+    #[test]
+    fn a_new_digest_on_the_same_tag_is_a_new_release_and_a_variable_with_no_value_is_one_that_cannot_be_read() {
+        let before = versions_in("Dockerfile", "FROM node:22-alpine@sha256:aaaaaaaaaaaaaaaaaaaaaaaa\nFROM ${BASE}\n", &[]);
+        let after = versions_in("Dockerfile", "FROM node:22-alpine@sha256:bbbbbbbbbbbbbbbbbbbbbbbb\nFROM ${BASE}\nFROM ${OTHER}\n", &[]);
+        let brought: Vec<String> = after.iter().filter(|r| !before.contains(r)).map(Release::label).collect();
+        assert_eq!(
+            brought,
+            ["image ${OTHER}", "image node:22-alpine@sha256:bbbbbbbbbbbb"],
+            "the digest is part of what changed, and an unchanged variable is not news"
+        );
+        let compose = versions_in("docker-compose.yml", "services:\n  app:\n    image: ${APP_IMAGE}\n", &[]);
+        assert!(compose.iter().all(|r| r.published_at.is_none() && r.unread.is_some()) && compose.len() == 1, "{compose:?}");
+    }
+
+    #[test]
+    fn a_pinned_digest_is_only_dated_by_a_tag_that_still_points_at_it() {
+        let fetch = |req: Request| -> Result<Response> {
+            if req.url == "https://hub.docker.com/v2/repositories/library/node/tags/22-alpine" {
+                return reply(json!({ "tag_last_pushed": "2026-12-01T04:00:00Z", "digest": "sha256:now" }));
+            }
+            if req.url.starts_with("https://quay.io/api/v1/repository/acme/app/tag/") {
+                return reply(json!({ "tags": [{ "name": "1", "start_ts": 1_796_100_000, "manifest_digest": "sha256:now" }] }));
+            }
+            Ok(Response { status: 404, headers: Vec::new(), body: Vec::new() })
+        };
+        let regs = Registries::new(&fetch);
+        let at = |registry: &str, repo: &str, tag: &str, digest: Option<&str>| {
+            regs.image(&ImageRef { registry: registry.into(), repo: repo.into(), tag: tag.into(), digest: digest.map(str::to_string) }).expect("reads")
+        };
+        assert_eq!(at("docker.io", "node", "22-alpine", Some("sha256:now")), Lookup::At(t("2026-12-01T04:00:00Z")));
+        assert!(matches!(at("docker.io", "node", "22-alpine", Some("sha256:old")), Lookup::Unknown(why) if why.contains("no longer points")));
+        assert_eq!(at("docker.io", "node", "22-alpine", None), Lookup::At(t("2026-12-01T04:00:00Z")), "no digest: the tag's push");
+        assert_eq!(at("quay.io", "acme/app", "1", Some("sha256:now")), Lookup::At(Timestamp::from_second(1_796_100_000).expect("a time")));
+        assert!(matches!(at("quay.io", "acme/app", "1", Some("sha256:old")), Lookup::Unknown(_)));
     }
 
     fn reply(body: Value) -> Result<crate::http::Response> {

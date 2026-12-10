@@ -2247,6 +2247,44 @@ fn a_docker_base_image_tag_is_held_until_the_tag_was_pushed_a_day_ago() {
 }
 
 #[test]
+fn a_pull_request_that_only_changes_an_image_digest_is_dated_by_the_digest_not_waved_through() {
+    let hub = "https://hub.docker.com/v2/repositories/library/node/tags/22-alpine";
+    let dockerfile = |digest: &str| format!("FROM node:22-alpine@sha256:{digest}\n");
+    let h = pr_harness(json!({}), BLOCK_OK, "aaa", green(), json!({}));
+    h.net(|n| {
+        changes(n, "aaa", json!([{ "filename": "Dockerfile", "status": "modified" }]), &[("Dockerfile", dockerfile("old"), dockerfile("new"))]);
+        // The tag has moved on again since: the new digest is not the one the registry dates.
+        n.routes.insert(0, (hub.to_string(), json!({ "tag_last_pushed": "2026-10-01T00:00:00Z", "digest": "sha256:newer" })));
+    });
+    h.cycle();
+    assert!(writes(&h).is_empty());
+    let told = h.told(NotifyEvent::Urgent);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].title.contains("image node:22-alpine@sha256:new") && told[0].title.contains("no longer points at the pinned digest"), "{}", told[0].title);
+    // Once the tag points at it, it is dated by the tag's push.
+    h.net(|n| n.routes.insert(0, (hub.to_string(), json!({ "tag_last_pushed": "2026-10-01T00:00:00Z", "digest": "sha256:new" }))));
+    h.advance(HOUR);
+    h.cycle();
+    assert_eq!(writes(&h).len(), 1);
+}
+
+#[test]
+fn an_image_a_variable_with_no_value_names_is_held() {
+    let h = pr_harness(json!({}), BLOCK_OK, "aaa", green(), json!({}));
+    h.net(|n| {
+        changes(
+            n,
+            "aaa",
+            json!([{ "filename": "docker-compose.yml", "status": "modified" }]),
+            &[("docker-compose.yml", "services:\n  app:\n    image: acme/app:1\n".to_string(), "services:\n  app:\n    image: ${APP_IMAGE}\n".to_string())],
+        );
+    });
+    h.cycle();
+    assert!(writes(&h).is_empty());
+    assert!(h.told(NotifyEvent::Urgent)[0].title.contains("image ${APP_IMAGE}: the image is named by a variable"), "{:?}", h.told(NotifyEvent::Urgent));
+}
+
+#[test]
 fn the_age_is_read_once_per_head_and_a_push_is_read_again() {
     let h = pr_harness(json!({}), BLOCK_OK, "aaa", json!([{ "name": "build", "status": "in_progress" }]), json!({}));
     let reads = |h: &Harness, what: &str| h.net.lock().unwrap_or_else(PoisonError::into_inner).requests.iter().filter(|u| u.contains(what)).count();
