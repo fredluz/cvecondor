@@ -4,18 +4,23 @@
 //! What an open case is waiting for, checked every cycle: a package release, an
 //! image rebuilt on a fixed runtime, or OSV naming a fixed version. When it
 //! ships, the case reopens so the responder applies it and removes the workaround.
+//! A release only counts once it is old enough (`autoMerge.minReleaseAgeHours`): a fix that exists but is younger
+//! keeps the case waiting, with the time it turns old enough.
 
 use std::cmp::Ordering;
 use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use jiff::Timestamp;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::http::{Fetch, Request, Response};
 use crate::name::{NAME, USER_AGENT};
+use crate::releases::{Lookup, Registries, package_times, parse_image};
+use crate::util::parse_time;
 use crate::versions::compare_loose;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,21 +77,22 @@ pub fn parse_waits(report: &str) -> Vec<FixWait> {
 
 static REVISION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"-r[0-9]+$").expect("valid regex"));
 
-/// The newest plain release (no letters once a leading `v` and a `-rN` revision are gone) at or above `floor`.
-fn at_least(versions: &[String], floor: &str) -> Option<String> {
-    let mut found: Vec<&String> = versions
+/// Every plain release (no letters once a leading `v` and a `-rN` revision are gone) at or above `floor`, oldest first.
+fn releases_at_least(versions: &[String], floor: &str) -> Vec<String> {
+    let mut found: Vec<String> = versions
         .iter()
         .filter(|v| {
             let bare = v.strip_prefix('v').unwrap_or(v);
             !REVISION.replace(bare, "").chars().any(|c| c.is_ascii_alphabetic()) && compare_loose(v, floor) != Ordering::Less
         })
+        .cloned()
         .collect();
     found.sort_by(|a, b| compare_loose(a, b));
-    found.last().map(|v| (*v).clone())
+    found
 }
 
 /// JS `encodeURIComponent`.
-fn encode_uri_component(s: &str) -> String {
+pub(crate) fn encode_uri_component(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
@@ -121,12 +127,31 @@ fn registry_versions(ecosystem: &str, name: &str, data: &Value) -> Result<Vec<St
 /// Looks up the fixed versions OSV names for an `Osv` wait (the caller owns the OSV cache).
 pub type OsvFixed<'a> = &'a dyn Fn(&FixWait) -> Result<Vec<String>>;
 
-/// The shipped version that satisfies the wait, or `None` while still waiting.
-pub fn check_wait(wait: &FixWait, fetch: &dyn Fetch, osv_fixed: Option<OsvFixed>) -> Result<Option<String>> {
+/// How old a release must be before a wait counts it as shipped.
+#[derive(Debug, Clone, Copy)]
+pub struct MinAge {
+    pub now: Timestamp,
+    pub ms: i64,
+}
+
+/// Where a wait stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Checked {
+    /// Nothing that satisfies it yet.
+    Open,
+    /// A release that satisfies it, old enough, is out.
+    Shipped(String),
+    /// A release that satisfies it is out but younger than the minimum age: `until` is when it is old enough.
+    Young { release: String, until: Timestamp },
+}
+
+/// Whether the wait is over. `age`: a release counts only once it was published that long ago; a publish time that
+/// cannot be read does not hold the case (the pull request's own check still does).
+pub fn check_wait(wait: &FixWait, fetch: &dyn Fetch, osv_fixed: Option<OsvFixed>, age: Option<MinAge>) -> Result<Checked> {
     match wait {
         FixWait::Osv { .. } => {
-            let Some(osv_fixed) = osv_fixed else { return Ok(None) };
-            Ok(Some(osv_fixed(wait)?.join(", ")).filter(|s| !s.is_empty()))
+            let Some(osv_fixed) = osv_fixed else { return Ok(Checked::Open) };
+            Ok(Some(osv_fixed(wait)?.join(", ")).filter(|s| !s.is_empty()).map_or(Checked::Open, Checked::Shipped))
         }
         FixWait::Package { ecosystem, name, at_least: floor } => {
             let encoded = encode_uri_component(name);
@@ -137,18 +162,31 @@ pub fn check_wait(wait: &FixWait, fetch: &dyn Fetch, osv_fixed: Option<OsvFixed>
                 "crates.io" => format!("https://crates.io/api/v1/crates/{encoded}"),
                 "RubyGems" => format!("https://rubygems.org/api/v1/versions/{encoded}.json"),
                 "Packagist" => format!("https://repo.packagist.org/p2/{name}.json"),
-                _ => return Ok(None),
+                _ => return Ok(Checked::Open),
             };
-            let mut request = Request::get(url).header("User-Agent", USER_AGENT).timeout(TIMEOUT);
-            if ecosystem == "npm" {
-                request = request.header("Accept", "application/vnd.npm.install-v1+json");
+            let get = |url: String, accept: &str| -> Result<Value> {
+                let response = fetch.fetch(Request::get(url).header("Accept", accept).header("User-Agent", USER_AGENT).timeout(TIMEOUT))?;
+                if !response.ok() {
+                    bail!("{ecosystem} {name}: HTTP {}", response.status);
+                }
+                response.json()
+            };
+            let data = get(url.clone(), if ecosystem == "npm" { "application/vnd.npm.install-v1+json" } else { "application/json" })?;
+            let found = releases_at_least(&registry_versions(ecosystem, name, &data)?, floor);
+            let Some(newest) = found.last() else { return Ok(Checked::Open) };
+            let Some(age) = age else { return Ok(Checked::Shipped(newest.clone())) };
+            // The short npm answer has no publish times: the whole one is read only when a release is out.
+            let times = if ecosystem == "npm" { package_times(ecosystem, name, &get(url, "application/json")?) } else { package_times(ecosystem, name, &data) };
+            let published = |version: &String| times.get(version).and_then(|at| parse_time(at));
+            let old_enough = |at: Timestamp| at.as_millisecond().saturating_add(age.ms) <= age.now.as_millisecond();
+            if let Some(version) = found.iter().rev().find(|v| published(v).is_none_or(old_enough)) {
+                return Ok(Checked::Shipped(version.clone()));
             }
-            let response = fetch.fetch(request)?;
-            if !response.ok() {
-                bail!("{ecosystem} {name}: HTTP {}", response.status);
-            }
-            let data: Value = response.json()?;
-            Ok(at_least(&registry_versions(ecosystem, name, &data)?, floor))
+            let soonest = found.iter().filter_map(|v| published(v).map(|at| (at, v))).min_by_key(|(at, _)| at.as_millisecond());
+            Ok(match soonest.and_then(|(at, v)| Some((Timestamp::from_millisecond(at.as_millisecond().saturating_add(age.ms)).ok()?, v))) {
+                Some((until, version)) => Checked::Young { release: format!("{ecosystem} {name} {version}"), until },
+                None => Checked::Shipped(newest.clone()),
+            })
         }
         FixWait::Image { image, env, at_least } => {
             let vars = image_env(image, fetch)?;
@@ -157,7 +195,19 @@ pub fn check_wait(wait: &FixWait, fetch: &dyn Fetch, osv_fixed: Option<OsvFixed>
             let Some(value) = vars.iter().find_map(|e| e.strip_prefix(&prefix)) else {
                 bail!("{image} sets no {env}: this wait can never resolve; wait on a package, or on a tag whose image sets {env}");
             };
-            Ok((compare_loose(value, at_least) != Ordering::Less).then(|| format!("{image} {env}={value}")))
+            if compare_loose(value, at_least) == Ordering::Less {
+                return Ok(Checked::Open);
+            }
+            let shipped = format!("{image} {env}={value}");
+            if let Some(age) = age
+                && let Ok(tag) = parse_image(image)
+                && let Lookup::At(pushed) = Registries::new(fetch).image(&tag)?
+                && pushed.as_millisecond().saturating_add(age.ms) > age.now.as_millisecond()
+                && let Ok(until) = Timestamp::from_millisecond(pushed.as_millisecond().saturating_add(age.ms))
+            {
+                return Ok(Checked::Young { release: image.clone(), until });
+            }
+            Ok(Checked::Shipped(shipped))
         }
     }
 }
@@ -348,15 +398,36 @@ mod tests {
     #[test]
     fn image_wait_resolves_when_the_tag_carries_the_fixed_runtime_and_waits_below_it() {
         assert_eq!(
-            check_wait(&image_wait(), &registry(&["PATH=/usr/bin", "APP_VERSION=1.4.4"]), None).expect("checks").as_deref(),
-            Some("acme/app:1-alpine APP_VERSION=1.4.4")
+            check_wait(&image_wait(), &registry(&["PATH=/usr/bin", "APP_VERSION=1.4.4"]), None, None).expect("checks"),
+            Checked::Shipped("acme/app:1-alpine APP_VERSION=1.4.4".to_string())
         );
-        assert_eq!(check_wait(&image_wait(), &registry(&["APP_VERSION=1.4.3"]), None).expect("checks"), None);
+        assert_eq!(check_wait(&image_wait(), &registry(&["APP_VERSION=1.4.3"]), None, None).expect("checks"), Checked::Open);
+    }
+
+    fn at(s: &str) -> Timestamp {
+        parse_time(s).expect("a time")
+    }
+
+    #[test]
+    fn an_image_pushed_too_recently_keeps_the_wait_open_with_the_time_it_turns_old_enough() {
+        let env = registry(&["APP_VERSION=1.4.4"]);
+        let hub = move |req: Request| {
+            if req.url == "https://hub.docker.com/v2/repositories/acme/app/tags/1-alpine" {
+                return Ok(json_response(&json!({ "tag_last_pushed": "2026-12-01T10:00:00Z" })));
+            }
+            env.fetch(req)
+        };
+        let age = |now: &str| Some(MinAge { now: at(now), ms: 24 * 3_600_000 });
+        assert_eq!(
+            check_wait(&image_wait(), &hub, None, age("2026-12-02T09:59:59Z")).expect("checks"),
+            Checked::Young { release: "acme/app:1-alpine".to_string(), until: at("2026-12-02T10:00:00Z") }
+        );
+        assert!(matches!(check_wait(&image_wait(), &hub, None, age("2026-12-02T10:00:00Z")).expect("checks"), Checked::Shipped(_)));
     }
 
     #[test]
     fn image_wait_on_a_variable_the_image_never_sets_fails_loudly() {
-        let error = check_wait(&image_wait(), &registry(&["PATH=/usr/bin"]), None).expect_err("never resolves");
+        let error = check_wait(&image_wait(), &registry(&["PATH=/usr/bin"]), None, None).expect_err("never resolves");
         assert!(error.to_string().contains("sets no APP_VERSION: this wait can never resolve"), "{error}");
     }
 
@@ -400,10 +471,36 @@ mod tests {
             Ok(json_response(&json!({ "versions": { "15.5.6": {}, "15.5.7": {}, "15.6.0-canary.1": {}, "15.5.9": {} } })))
         };
         let wait = |at_least: &str| FixWait::Package { ecosystem: "npm".into(), name: "@acme/next".into(), at_least: at_least.into() };
-        assert_eq!(check_wait(&wait("15.5.7"), &registry, None).expect("checks").as_deref(), Some("15.5.9"));
-        assert_eq!(check_wait(&wait("15.6.0"), &registry, None).expect("checks"), None);
+        assert_eq!(check_wait(&wait("15.5.7"), &registry, None, None).expect("checks"), Checked::Shipped("15.5.9".to_string()));
+        assert_eq!(check_wait(&wait("15.6.0"), &registry, None, None).expect("checks"), Checked::Open);
         let down = |_: Request| Ok(Response { status: 500, headers: Vec::new(), body: Vec::new() });
-        assert_eq!(check_wait(&wait("1"), &down, None).expect_err("fails").to_string(), "npm @acme/next: HTTP 500");
+        assert_eq!(check_wait(&wait("1"), &down, None, None).expect_err("fails").to_string(), "npm @acme/next: HTTP 500");
+    }
+
+    #[test]
+    fn a_fix_that_is_out_but_young_waits_for_the_newest_release_old_enough_or_the_time_the_first_turns_old_enough() {
+        // The short npm answer lists versions; the whole one has the publish times.
+        let registry = |req: Request| {
+            assert_eq!(req.url, "https://registry.npmjs.org/@acme%2Fnext");
+            let whole = req.headers.iter().any(|(k, v)| k == "Accept" && v == "application/json");
+            Ok(json_response(&if whole {
+                json!({ "time": { "created": "2020-01-01T00:00:00Z", "15.5.6": "2026-11-01T00:00:00Z", "15.5.7": "2026-12-01T10:00:00Z", "15.5.9": "2026-12-01T20:00:00Z" } })
+            } else {
+                json!({ "versions": { "15.5.6": {}, "15.5.7": {}, "15.5.9": {} } })
+            }))
+        };
+        let wait = |at_least: &str| FixWait::Package { ecosystem: "npm".into(), name: "@acme/next".into(), at_least: at_least.into() };
+        let age = |now: &str| Some(MinAge { now: at(now), ms: 24 * 3_600_000 });
+        // Both fixed releases are under a day old: the case waits for the first of them.
+        assert_eq!(
+            check_wait(&wait("15.5.7"), &registry, None, age("2026-12-02T09:00:00Z")).expect("checks"),
+            Checked::Young { release: "npm @acme/next 15.5.7".to_string(), until: at("2026-12-02T10:00:00Z") }
+        );
+        // 15.5.7 is a day old, 15.5.9 is not: the older one is what to move to.
+        assert_eq!(check_wait(&wait("15.5.7"), &registry, None, age("2026-12-02T10:00:00Z")).expect("checks"), Checked::Shipped("15.5.7".to_string()));
+        assert_eq!(check_wait(&wait("15.5.7"), &registry, None, age("2026-12-02T20:00:00Z")).expect("checks"), Checked::Shipped("15.5.9".to_string()));
+        // Nothing at or above the floor yet is open, young or not.
+        assert_eq!(check_wait(&wait("15.6.0"), &registry, None, age("2026-12-02T20:00:00Z")).expect("checks"), Checked::Open);
     }
 
     #[test]
@@ -412,8 +509,8 @@ mod tests {
         let never = |_: Request| -> Result<Response> { panic!("OSV waits make no request") };
         let fixed = |_: &FixWait| Ok(vec!["1.2".to_string(), "1.3".to_string()]);
         let none = |_: &FixWait| Ok(Vec::new());
-        assert_eq!(check_wait(&wait, &never, Some(&fixed)).expect("checks").as_deref(), Some("1.2, 1.3"));
-        assert_eq!(check_wait(&wait, &never, Some(&none)).expect("checks"), None);
-        assert_eq!(check_wait(&wait, &never, None).expect("checks"), None);
+        assert_eq!(check_wait(&wait, &never, Some(&fixed), None).expect("checks"), Checked::Shipped("1.2, 1.3".to_string()));
+        assert_eq!(check_wait(&wait, &never, Some(&none), None).expect("checks"), Checked::Open);
+        assert_eq!(check_wait(&wait, &never, None, None).expect("checks"), Checked::Open);
     }
 }

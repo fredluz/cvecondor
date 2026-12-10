@@ -21,6 +21,7 @@ pub mod matching;
 pub mod name;
 pub mod notify;
 pub mod relay;
+pub mod releases;
 pub mod responder;
 pub mod retry;
 pub mod secrets;

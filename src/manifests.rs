@@ -665,6 +665,11 @@ pub fn is_repo_file(path: &str) -> bool {
     !is_vendored(path) && file_type(path).is_some()
 }
 
+/// A file that pins package, runtime or image versions: any `parse_repo_file` reads, but the deploy-platform ones.
+pub fn names_versions(path: &str) -> bool {
+    !is_vendored(path) && !matches!(file_type(path), None | Some(FileType::Platform))
+}
+
 /// A Dockerfile or compose file, which names the images the repo runs.
 pub fn names_images(path: &str) -> bool {
     !is_vendored(path) && matches!(file_type(path), Some(FileType::Dockerfile | FileType::Compose))

@@ -142,6 +142,12 @@ pub struct Net {
     pub writes: Vec<(String, Value)>,
     /// A PUT to a `/merge` URL answers this status and message instead of success.
     pub refuse_merge: Option<(u16, String)>,
+    /// Extra routes served as plain text (a file's contents): URL prefix → body. Looked at before `routes`.
+    pub raw: Vec<(String, String)>,
+    /// Every URL the double was asked for, in order.
+    pub requests: Vec<String>,
+    /// URL prefixes that answer 503.
+    pub down: Vec<String>,
 }
 
 impl Net {
@@ -186,6 +192,10 @@ pub fn network(net: &SharedNet, sources: &[SourceDef]) -> impl Fetch + use<> {
     move |req: Request| -> Result<Response> {
         let mut net = net.lock().unwrap_or_else(PoisonError::into_inner);
         let url = req.url.as_str();
+        net.requests.push(url.to_string());
+        if net.down.iter().any(|prefix| url.starts_with(prefix.as_str())) {
+            return reply(503, Vec::new());
+        }
         if req.method == "PUT" {
             let body: Value = serde_json::from_slice(req.body.as_deref().unwrap_or_default()).unwrap_or(Value::Null);
             net.writes.push((url.to_string(), body));
@@ -216,6 +226,9 @@ pub fn network(net: &SharedNet, sources: &[SourceDef]) -> impl Fetch + use<> {
             if let Some(record) = net.records.get(&id) {
                 return reply(200, serde_json::to_vec(record)?);
             }
+        }
+        if let Some((_, text)) = net.raw.iter().find(|(prefix, _)| url.starts_with(prefix.as_str())) {
+            return reply(200, text.as_str());
         }
         if let Some((_, body)) = net.routes.iter().find(|(prefix, _)| url.starts_with(prefix.as_str())) {
             return reply(200, serde_json::to_vec(body)?);
