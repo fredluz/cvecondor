@@ -329,13 +329,14 @@ fn respond_now(config: &Config, key: Option<&str>, mode_flag: Option<&str>) -> R
         let key = find_case(&cases, key)?;
         let now = util::now();
         let mut c = cases[&key].clone();
-        let prepared = prepare_case(config, &mut c, &inventory, &cases, now)?;
+        let states = crate::service::service_states(config, &inventory, now);
+        let prepared = prepare_case(config, &mut c, &inventory, &cases, &states, now)?;
         let mode = mode_flag.unwrap_or(prepared.mode);
         if mode != prepared.mode {
-            write_file_atomic(&prepared.file, &json_pretty(&case_file(config, &c, &inventory, &cases, mode, now))?)?;
+            write_file_atomic(&prepared.file, &json_pretty(&case_file(config, prepared.run.as_ref().unwrap_or(&c), &inventory, &cases, mode, now))?)?;
         }
         with_deps(config, true, &Net, |deps| match deps.respond {
-            Some(respond) => respond(&c, &prepared.file, mode, Run { batch: false, retry: false }),
+            Some(respond) => respond(prepared.run.as_ref().unwrap_or(&c), &prepared.file, mode, Run { batch: false, retry: false }),
             None => Err(anyhow!("no responder configured: add \"responder\" to the config")),
         })?;
         c.state = CaseState::Handled;
@@ -703,7 +704,7 @@ fn status(config: &Config, show_closed: bool) -> Result<String> {
     if let Some(inventory) = inventory {
         let down = services_down(config, inventory);
         if !down.is_empty() {
-            lines.push(format!("Services down: {}", down.join("; ")));
+            lines.push(format!("Services down: {} (no agent work for them until they run again)", down.join("; ")));
         }
     }
     lines.push(format!(

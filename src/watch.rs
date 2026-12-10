@@ -277,6 +277,11 @@ pub struct Case {
     /// there means a state file from before this field — the old behaviour: it reopens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_prior: Option<ServicePrior>,
+    /// Places this case is owed a run for: their service was down when a run was due, or when the last run was made
+    /// without them, or a fix pull request there was closed because of it. When one of them runs again the case
+    /// reopens, once, for all that was collected meanwhile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_out: Option<Vec<Place>>,
     /// Where this case stands as judged: set from `judging` when a response finishes it. A case that still stands
     /// as judged (`Judged::covers`) is not judged again when it returns by a route that changes nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1066,6 +1071,7 @@ fn new_case(key: String, kind: CaseKind, title: String, state: CaseState, reason
         status_detail: None,
         status_at: None,
         service_prior: None,
+        left_out: None,
         judged: None,
         judging: None,
         advisories: None,
@@ -1134,73 +1140,121 @@ fn match_again(c: &mut Case, summary: &mut CycleSummary, at: &str, inventory: &I
     summary.reopened.push(c.key.clone());
 }
 
-/// The service state of one case's repos: `down` only when every `repo:` place's service
-/// resolves down (and at least one resolves), `running` when any runs, `None` for anything
-/// unproven — unknown is treated as running.
-fn case_service(c: &Case, states: &IndexMap<String, crate::service::Resolution>) -> Option<ServiceState> {
-    let mut seen = false;
-    let mut all_down = true;
-    for p in &c.places {
-        if !p.r#where.starts_with("repo:") {
-            continue;
-        }
-        if let Some(state) = states.get(&place_name(&p.host, &p.r#where)).and_then(|r| r.state) {
-            seen = true;
-            all_down &= state.is_down();
-        }
-    }
-    if seen && all_down {
-        Some(ServiceState::Down)
-    } else if all_down {
-        None
-    } else {
-        Some(ServiceState::Running)
-    }
+/// A service's state per repo (`owner/name`), as `service_states` resolves them.
+pub type ServiceStates = IndexMap<String, crate::service::Resolution>;
+
+/// What `status` shows while a case waits on a stopped service.
+const SERVICE_HOLD: &str = "the service to come back";
+
+/// Whether `p` is a repo whose service is down or not deployed. Anything unproven (no state file, a stale one, a repo
+/// nothing maps) is not down: unknown is treated as running.
+fn place_down(p: &Place, states: &ServiceStates) -> bool {
+    p.r#where.starts_with("repo:") && states.get(&place_name(&p.host, &p.r#where)).and_then(|r| r.state).is_some_and(ServiceState::is_down)
 }
 
-/// Re-reads each case's service and keeps `waiting: service` current: a down service waits on the service
-/// (its real wait kept in `service_prior`), a service back returns it to that wait. With no wait remembered (a state
-/// file from before `service_prior`) it settles back from the run on record, the same: a service that stopped and
-/// started changes nothing to judge. Only a `shutdown` (the responder stopped it) reopens when the service is back.
+/// The places of `c` whose service is down.
+fn down_places(c: &Case, states: &ServiceStates) -> Vec<Place> {
+    c.places.iter().filter(|p| place_down(p, states)).cloned().collect()
+}
+
+/// `down` when every place of the case is a repo whose service is down: nothing of it runs, so it gets no agent work
+/// (`apply_services`). `running` when some place runs (a case with places down and up is run for the up ones), `None`
+/// when nothing is proven: unknown is treated as running.
+fn case_service(c: &Case, states: &ServiceStates) -> Option<ServiceState> {
+    let down = c.places.iter().filter(|p| place_down(p, states)).count();
+    if down > 0 && down == c.places.len() {
+        return Some(ServiceState::Down);
+    }
+    let runs = c
+        .places
+        .iter()
+        .any(|p| p.r#where.starts_with("repo:") && states.get(&place_name(&p.host, &p.r#where)).and_then(|r| r.state).is_some_and(|s| !s.is_down()));
+    (runs || down > 0).then_some(ServiceState::Running)
+}
+
+/// A case whose service is down: no triage, no responder run, no retry, no merge and no line until it runs again.
+fn held(c: &Case) -> bool {
+    c.service == Some(ServiceState::Down) && c.status() != CaseStatus::Closed
+}
+
+/// Back to the responder because the service it waited on runs again: one catch-up run for what was collected while
+/// it was down. A case never run is simply dispatched for the first time.
+fn reopen_for_service(c: &mut Case, summary: &mut CycleSummary, at: &str, why: &str) {
+    if c.state != CaseState::Pending {
+        c.state = CaseState::Pending;
+        c.reason = why.to_string();
+        c.reopened_at = Some(at.to_string());
+        c.previous_report = c.report.clone().or_else(|| c.previous_report.take());
+        summary.reopened.push(c.key.clone());
+    }
+    c.updated_at = at.to_string();
+    mark_open(c, at);
+}
+
+/// Re-reads each case's service (`service_states`) and keeps the rule that a service that is down gets no agent work
+/// at all: a case whose places are all down waits on the service (`waiting: service`) and is not dispatched, retried,
+/// merged or told; its matches are still recorded, by code. The wait it was in is kept in `service_prior`. When the
+/// service runs again the case reopens for one catch-up run if anything was collected meanwhile (`left_out`: it never
+/// ran, or a fix pull request was closed), else returns to the wait it was in. A case with some places down and some
+/// up is not held: it is run for the up ones (`prepare_case`), and reopens when a left-out place runs again.
 pub fn service_phase(config: &Config, inventory: &Inventory, cases: &mut IndexMap<String, Case>, summary: &mut CycleSummary, at: &str, now: Timestamp) {
-    let states = service_states(config, inventory, now);
+    apply_services(&service_states(config, inventory, now), cases, summary, at);
+}
+
+fn apply_services(states: &ServiceStates, cases: &mut IndexMap<String, Case>, summary: &mut CycleSummary, at: &str) {
     for c in cases.values_mut() {
-        let resolution = case_service(c, &states);
-        c.service = resolution;
-        match (c.status(), resolution) {
-            (CaseStatus::Waiting, Some(state)) if state.is_down() => {
-                // Entering (not re-stamping): keep what it waits on so a service back returns it there
-                // untouched. A wait that is already `service` (a shutdown) records nothing: there is
-                // nowhere to return, so it reopens when the service is back.
-                if c.status_reason() != Some(StatusReason::Service) {
+        let down = down_places(c, states);
+        c.service = case_service(c, states);
+        if c.status() == CaseStatus::Closed {
+            continue;
+        }
+        let on_service = c.status() == CaseStatus::Waiting && c.status_reason() == Some(StatusReason::Service);
+        if c.service == Some(ServiceState::Down) {
+            match c.status() {
+                CaseStatus::Open => {
+                    // Not run yet: it is owed a run for these places. One already run, or running, owes nothing:
+                    // its result lands first (`merge_responses`) and the wait it settles on is what is kept.
+                    if c.state == CaseState::Pending {
+                        c.left_out = Some(down);
+                    }
+                    c.service_prior = None;
+                    settle(c, CaseStatus::Waiting, Some(StatusReason::Service), SERVICE_HOLD, at);
+                }
+                CaseStatus::Waiting if !on_service => {
+                    // Entering (not re-stamping): keep what it waits on, so a service back returns it there.
                     c.service_prior = Some(ServicePrior {
                         status: c.status(),
                         reason: c.status_reason().unwrap_or(StatusReason::Watching),
                         detail: c.status_detail.clone().filter(|d| !d.is_empty()),
                     });
+                    settle(c, CaseStatus::Waiting, Some(StatusReason::Service), SERVICE_HOLD, at);
                 }
-                settle(c, CaseStatus::Waiting, Some(StatusReason::Service), "the service to come back", at);
+                _ => {}
             }
-            (CaseStatus::Waiting, _) if c.status_reason() == Some(StatusReason::Service) => {
-                if let Some(prior) = c.service_prior.take() {
-                    // It had somewhere to wait before: it goes back there, nothing for the responder.
-                    settle(c, prior.status, Some(prior.reason), prior.detail.unwrap_or_else(|| prior.reason.default_detail().to_string()), at);
-                } else if c.state == CaseState::Handled && !c.triage.as_ref().is_some_and(|t| t.path == TriagePath::Shutdown) {
-                    // Nothing was remembered, but the run on record says what it waited on: back to that.
-                    settle_back(c, at, "its service is back; nothing else changed");
-                } else {
-                    // A service the responder stopped is back (or nothing is on record to settle by): the responder
-                    // picks it up again.
-                    c.state = CaseState::Pending;
-                    c.reason = "its service is back".to_string();
-                    c.reopened_at = Some(at.to_string());
-                    c.previous_report = c.report.clone().or_else(|| c.previous_report.take());
-                    c.updated_at = at.to_string();
-                    mark_open(c, at);
-                    summary.reopened.push(c.key.clone());
-                }
+            continue;
+        }
+        let owed = c.left_out.as_deref().is_some_and(|l| !l.is_empty());
+        let returned = c.left_out.iter().flatten().any(|p| c.places.contains(p) && !down.contains(p));
+        // What stays owed is what is still down.
+        let stay = c.left_out.as_ref().map(|l| l.iter().filter(|p| down.contains(p)).cloned().collect::<Vec<_>>()).filter(|l| !l.is_empty());
+        if on_service {
+            c.left_out = stay;
+            if owed {
+                reopen_for_service(c, summary, at, "its service is back");
+            } else if let Some(prior) = c.service_prior.take() {
+                // It had somewhere to wait before and collected nothing: it goes back there, nothing for the responder.
+                settle(c, prior.status, Some(prior.reason), prior.detail.unwrap_or_else(|| prior.reason.default_detail().to_string()), at);
+            } else if c.state == CaseState::Handled && !c.triage.as_ref().is_some_and(|t| t.path == TriagePath::Shutdown) {
+                // Nothing was remembered, but the run on record says what it waited on: back to that.
+                settle_back(c, at, "its service is back; nothing else changed");
+            } else {
+                // A service the responder stopped is back (or nothing is on record to settle by): the responder
+                // picks it up again.
+                reopen_for_service(c, summary, at, "its service is back");
             }
-            _ => {}
+        } else if returned && c.status() == CaseStatus::Waiting {
+            c.left_out = stay;
+            reopen_for_service(c, summary, at, "its service is back");
         }
     }
 }
@@ -1262,6 +1316,8 @@ struct Cycle<'a, 'b> {
     /// OSV ids matching the inventory this cycle, with the items each matched, and the families asked (`reconcile` reads them).
     matched: IndexMap<String, Vec<InventoryItem>>,
     queried: IndexSet<String>,
+    /// Each repo's service state, read once for the cycle.
+    states: ServiceStates,
 }
 
 /// How often a fix pull request is looked at: its checks and merge state change slowly, and each look is a few GitHub calls.
@@ -1278,6 +1334,7 @@ pub fn run_cycle(config: &Config, deps: &CycleDeps) -> Result<CycleSummary> {
         summary.skipped = Some("no inventory yet".to_string());
         return Ok(summary);
     };
+    let states = service_states(config, &inventory, now);
     let mut cy = Cycle {
         config,
         deps,
@@ -1290,6 +1347,7 @@ pub fn run_cycle(config: &Config, deps: &CycleDeps) -> Result<CycleSummary> {
         queue: retry::read(dir),
         matched: IndexMap::new(),
         queried: IndexSet::new(),
+        states,
     };
     let records: Mutex<IndexMap<String, OsvRecord>> = Mutex::new(read_state(dir, "osv-records.json").unwrap_or_default());
     let mut rotation = RotationMap::new();
@@ -1316,9 +1374,9 @@ pub fn run_cycle(config: &Config, deps: &CycleDeps) -> Result<CycleSummary> {
             mark_open(c, &cy.at);
         }
     }
-    // Service states re-read each cycle: a down service waits on the service itself, a service
-    // back reopens its case for the responder (before dispatch, so the response lands this cycle).
-    service_phase(config, &inventory, &mut cy.cases, &mut cy.summary, &cy.at, now);
+    // Service states are read once a cycle: a case whose service is down waits on it (nothing is dispatched, retried or
+    // merged for it), and one whose service is back reopens for the responder, before dispatch so the response lands this cycle.
+    apply_services(&cy.states, &mut cy.cases, &mut cy.summary, &cy.at);
 
     let vendors = detect_vendors(&inventory, config);
     cy.summary.vendors = vendors.len();
@@ -1357,6 +1415,7 @@ pub fn run_cycle(config: &Config, deps: &CycleDeps) -> Result<CycleSummary> {
     cy.releases_phase();
     cy.merge_phase();
     cy.reconcile();
+    cy.hold_services();
     cy.group_by_place();
     cy.dispatch()?;
     cy.secrets_phase();
@@ -2236,11 +2295,14 @@ impl Cycle<'_, '_> {
         let keys: Vec<String> = self.cases.values().filter(|c| open(c)).map(|c| c.key.clone()).collect();
         // One reader for the cycle: a package several pull requests move to is asked about once.
         let registries = Registries::new(self.deps.fetch);
+        let down_repos: HashSet<String> =
+            self.states.iter().filter(|(_, r)| r.state.is_some_and(ServiceState::is_down)).map(|(repo, _)| repo.to_lowercase()).collect();
         for key in keys {
             let Some(c) = self.cases.get_mut(&key) else { continue };
             let report = c.report.clone();
             let Some(prs) = c.pull_requests.as_mut() else { continue };
             let mut looked = false;
+            let mut stopped: Vec<String> = Vec::new();
             for pr in prs.iter_mut().filter(|p| p.state == PrState::Open) {
                 let recent =
                     pr.checked_at.as_deref().and_then(parse_time).is_some_and(|t| self.now.as_millisecond() - t.as_millisecond() < PR_CHECK_MINUTES * 60_000);
@@ -2248,6 +2310,16 @@ impl Cycle<'_, '_> {
                     continue;
                 }
                 looked = true;
+                // A service that is down gets no merge pass: its pull request is closed, with no comment, not merged.
+                if pr.repo_path().is_some_and(|repo| down_repos.contains(&repo)) {
+                    match automerge::close(self.deps.fetch, &config.auto_merge, &config.collectors, pr, self.now) {
+                        Ok(()) if pr.state == PrState::Closed => stopped.extend(pr.repo_path()),
+                        Ok(()) => {}
+                        Err(e) => record_error(config, &mut self.summary, &format!("pull request {}", pr.url), &e),
+                    }
+                    continue;
+                }
+
                 match automerge::evaluate(self.deps.fetch, &registries, &config.auto_merge, &config.collectors, pr, self.now, false).map(|seen| seen.alert) {
                     Ok(None) => {}
                     Ok(Some(alert)) => {
@@ -2266,6 +2338,15 @@ impl Cycle<'_, '_> {
                         }
                     }
                     Err(e) => record_error(config, &mut self.summary, &format!("pull request {}", pr.url), &e),
+                }
+            }
+            // What was closed is owed a fresh run when its service is back.
+            for repo in stopped {
+                for p in c.places.iter().filter(|p| p.r#where.starts_with("repo:") && place_name(&p.host, &p.r#where).to_lowercase() == repo) {
+                    let owed = c.left_out.get_or_insert_with(Vec::new);
+                    if !owed.contains(p) {
+                        owed.push(p.clone());
+                    }
                 }
             }
             if !looked || c.status() != CaseStatus::Waiting {
@@ -2521,6 +2602,12 @@ impl Cycle<'_, '_> {
         }
     }
 
+    /// Cases that came to work during the cycle (a new match, a shipped fix) on a service that is down wait on it too,
+    /// before anything is dispatched.
+    fn hold_services(&mut self) {
+        apply_services(&self.states, &mut self.cases, &mut self.summary, &self.at);
+    }
+
     /// Dispatch, in batches. The cases that turn pending in one cycle are told together in one message, rated, the
     /// urgent ones on top. The responder then works through them (most serious first, maxPerCycle a cycle), and the
     /// batch's results come as one report once every response in it has finished.
@@ -2530,11 +2617,11 @@ impl Cycle<'_, '_> {
         let at = self.at.clone();
         let notify = &self.deps.notify;
         let mut pending: Vec<String> =
-            self.cases.values().filter(|c| c.state == CaseState::Pending && c.status() != CaseStatus::Closed).map(|c| c.key.clone()).collect();
+            self.cases.values().filter(|c| c.state == CaseState::Pending && c.status() != CaseStatus::Closed && !held(c)).map(|c| c.key.clone()).collect();
         let mut prepared: IndexMap<String, Prepared> = IndexMap::new();
         for key in &pending {
             let mut c = self.cases[key.as_str()].clone();
-            let p = prepare_case(config, &mut c, inventory, &self.cases, self.now)?;
+            let p = prepare_case(config, &mut c, inventory, &self.cases, &self.states, self.now)?;
             self.cases.insert(key.clone(), c);
             prepared.insert(key.clone(), p);
         }
@@ -2569,7 +2656,8 @@ impl Cycle<'_, '_> {
                 .iter()
                 .map(|k| {
                     let c = &self.cases[k.as_str()];
-                    format!("## {}: {}\n\n{}\n", rating_of(c).as_str(), c.title, case_notice(c, &prepared[k.as_str()].file).text)
+                    let (shown, file) = (prepared[k.as_str()].run.as_ref().unwrap_or(c), &prepared[k.as_str()].file);
+                    format!("## {}: {}\n\n{}\n", rating_of(c).as_str(), c.title, case_notice(shown, file).text)
                 })
                 .collect();
             batches.push(batch.clone());
@@ -2627,7 +2715,7 @@ impl Cycle<'_, '_> {
                     responding += 1;
                     // A newer event for a queued case replaces its retry rather than adding a second run.
                     self.queue.replace(key);
-                    let started = respond(c, &p.file, p.mode, Run { batch: true, retry: false });
+                    let started = respond(p.run.as_ref().unwrap_or(c), &p.file, p.mode, Run { batch: true, retry: false });
                     if let Some(c) = self.cases.get_mut(key) {
                         c.state = CaseState::Handled;
                         c.handled_by = Some(HandledBy::Responder);
@@ -2664,7 +2752,7 @@ impl Cycle<'_, '_> {
                         };
                         settle(c, CaseStatus::Waiting, Some(reason), detail, &at);
                     }
-                    write_file_atomic(&p.report, &format!("{}\n", case_notice(&self.cases[key.as_str()], &p.file).text))?;
+                    write_file_atomic(&p.report, &format!("{}\n", case_notice(p.run.as_ref().unwrap_or(&self.cases[key.as_str()]), &p.file).text))?;
                 }
                 if let Some(c) = self.cases.get_mut(key) {
                     c.dispatch_error = None;
@@ -2713,7 +2801,10 @@ impl Cycle<'_, '_> {
             .iter()
             .filter(|e| !running.contains(&e.key))
             .filter_map(|e| {
-                self.cases.get(&e.key).filter(|c| c.state != CaseState::Pending && c.status() != CaseStatus::Closed).map(|c| (c.clone(), e.failed_at.clone()))
+                self.cases
+                    .get(&e.key)
+                    .filter(|c| c.state != CaseState::Pending && c.status() != CaseStatus::Closed && !held(c))
+                    .map(|c| (c.clone(), e.failed_at.clone()))
             })
             .collect();
         due.sort_by(|(a, a_failed), (b, b_failed)| retry_order(a, b).then(a_failed.cmp(b_failed)));
@@ -2723,8 +2814,8 @@ impl Cycle<'_, '_> {
             }
             *responding += 1;
             let key = c.key.clone();
-            let started =
-                prepare_case(config, &mut c, self.inventory, &self.cases, now).and_then(|p| respond(&c, &p.file, p.mode, Run { batch: false, retry: true }));
+            let started = prepare_case(config, &mut c, self.inventory, &self.cases, &self.states, now)
+                .and_then(|p| respond(p.run.as_ref().unwrap_or(&c), &p.file, p.mode, Run { batch: false, retry: true }));
             self.cases.insert(key.clone(), c);
             match started {
                 Ok(()) => {
@@ -2764,11 +2855,14 @@ impl Cycle<'_, '_> {
 }
 
 /// Where a prepared case's files are: its case file, the mode it will run in and where its report goes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Prepared {
     pub file: PathBuf,
     pub mode: Mode,
     pub report: PathBuf,
+    /// The case as the run sees it, when some of its places are left out because their service is down; `None`: the
+    /// case itself.
+    pub run: Option<Case>,
 }
 
 /// How many related cases (the most recent) a case file carries: a long wave on one package does not fill the brief.
@@ -2860,35 +2954,65 @@ fn runbooks_for(config: &Config, c: &Case) -> Vec<String> {
         .collect()
 }
 
-/// Rates a case for the user, names its report and writes the case file a responder (or the agent in charge) works from.
-pub fn prepare_case(config: &Config, c: &mut Case, inventory: &Inventory, cases: &IndexMap<String, Case>, now: Timestamp) -> Result<Prepared> {
+/// A copy of `c` as a run sees it: the places whose service is down, their targets and affected items taken out, and
+/// the places named in `left_out`.
+fn run_view(c: &Case, down: &[Place]) -> Case {
+    let is_down = |host: &str, place: &str| down.iter().any(|p| p.host == host && p.r#where == place);
+    let mut run = c.clone();
+    run.places.retain(|p| !down.contains(p));
+    run.targets.retain(|line| {
+        let mut words = line.split_whitespace();
+        !matches!((words.next(), words.next()), (Some(host), Some(place)) if is_down(host, place))
+    });
+    if let Some(affected) = run.affected.as_mut() {
+        affected.retain(|a| !is_down(&a.host, &a.r#where));
+    }
+    run.left_out = Some(down.to_vec());
+    run
+}
+
+/// Rates a case for the user, names its report and writes the case file a responder (or the agent in charge) works
+/// from. A place whose service is down is left out of all of it (`Prepared::run` is the case without it, and the case
+/// remembers it in `left_out`); a case whose every place is down is never prepared: nothing runs for it.
+pub fn prepare_case(
+    config: &Config,
+    c: &mut Case,
+    inventory: &Inventory,
+    cases: &IndexMap<String, Case>,
+    states: &ServiceStates,
+    now: Timestamp,
+) -> Result<Prepared> {
+    c.service = case_service(c, states);
+    if c.service == Some(ServiceState::Down) {
+        bail!("its service is down: nothing runs for it, so it gets no agent work until the service is back");
+    }
+    for line in &mut c.targets {
+        // Target lines of an earlier version carried a note that the service was down.
+        if let Some(plain) = line.strip_suffix(" (service down)") {
+            *line = plain.to_string();
+        }
+    }
+    let down = down_places(c, states);
+    c.left_out = Some(down.clone()).filter(|d| !d.is_empty());
+    if down.is_empty() {
+        return prepare_run(config, c, inventory, cases, now);
+    }
+    let mut run = run_view(c, &down);
+    let mut prepared = prepare_run(config, &mut run, inventory, cases, now)?;
+    c.report.clone_from(&run.report);
+    c.at_risk.clone_from(&run.at_risk);
+    c.assessment.clone_from(&run.assessment);
+    c.judging.clone_from(&run.judging);
+    prepared.run = Some(run);
+    Ok(prepared)
+}
+
+fn prepare_run(config: &Config, c: &mut Case, inventory: &Inventory, cases: &IndexMap<String, Case>, now: Timestamp) -> Result<Prepared> {
     let mode = case_mode(config, c, inventory);
     let file = case_path(&config.state_dir, &c.key);
     let report = report_path(config, &c.key, now);
     c.report = Some(lossy(&report));
-    // A service that is down isn't exploitable: repo targets get a `running: false` for `assess`
-    // and a "(service down)" on their lines, so the rating and the responder both see it.
-    {
-        let states = service_states(config, inventory, now);
-        c.service = case_service(c, &states);
-        let down: HashSet<String> = states.iter().filter(|(_, r)| r.state.is_some_and(|s| s.is_down())).map(|(repo, _)| repo.clone()).collect();
-        c.targets = c
-            .targets
-            .iter()
-            .map(|line| {
-                let unmarked = line.strip_suffix(" (service down)").unwrap_or(line.as_str());
-                let marked = unmarked.split_whitespace().nth(1).is_some_and(|w| down.contains(w.trim_start_matches("repo:")));
-                if marked { format!("{unmarked} (service down)") } else { unmarked.to_string() }
-            })
-            .collect();
-        if let Some(affected) = c.affected.as_mut() {
-            for a in affected.iter_mut() {
-                if let Some(repo) = a.r#where.strip_prefix("repo:") {
-                    a.running = down.contains(repo).then_some(false).or(a.running);
-                }
-            }
-        }
-    }
+
     if c.kind == CaseKind::Vulnerability {
         let at_risk: Vec<SecretFinding> = secrets_at_risk(inventory, &c.places, &[]).into_iter().filter(|s| s.exposure != Exposure::CiSecret).collect();
         c.at_risk = Some(at_risk.iter().map(describe_secret).collect());
@@ -2926,7 +3050,7 @@ pub fn prepare_case(config: &Config, c: &mut Case, inventory: &Inventory, cases:
         (Some(parent), Some(name)) => write_state(parent, name, &text)?,
         _ => bail!("bad case file path {}", file.display()),
     }
-    Ok(Prepared { file, mode, report })
+    Ok(Prepared { file, mode, report, run: None })
 }
 
 /// The case file a responder works from: the case, its places' services, runbooks and related cases.
@@ -2941,23 +3065,6 @@ pub fn case_file(config: &Config, c: &Case, inventory: &Inventory, cases: &Index
     );
     let services: Vec<_> = inventory.services.iter().filter(|s| places.contains(&format!("{} {}", s.host, s.r#where))).collect();
     out.insert("services".into(), serde_json::to_value(services).expect("services serialize"));
-    // Each repo's service state, resolved: the responder reads it before judging exploitability.
-    let states = service_states(config, inventory, now);
-    let service_states_json: Map<String, Value> = states
-        .iter()
-        .filter(|(repo, _)| c.places.iter().any(|p| p.r#where.starts_with("repo:") && &place_name(&p.host, &p.r#where) == *repo))
-        .map(|(repo, r)| {
-            (
-                repo.clone(),
-                json!({
-                    "state": r.state.map(|s| s.as_str()).unwrap_or("unknown"),
-                    "detail": r.detail,
-                    "containers": r.containers,
-                }),
-            )
-        })
-        .collect();
-    out.insert("serviceStates".into(), Value::Object(service_states_json));
     out.insert("priority".into(), json!(config.priority));
     out.insert("actOn".into(), json!(config.responder.as_ref().map(|r| r.act_on.clone()).unwrap_or_default()));
     out.insert("runbooks".into(), json!(runbooks_for(config, c)));

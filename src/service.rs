@@ -1,8 +1,8 @@
 // Copyright 2026 The CVECondor Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Whether a repo's service is deployed and running — read before triage judges
-//! exploitability, so a service that is down is never called exploitable.
+//! Whether a repo's service is deployed and running — read before anything is dispatched: a service that is down
+//! or not deployed gets no agent work at all (`watch.rs`, `apply_services`).
 //!
 //! The watcher container has no Docker socket by design. The state comes from a
 //! file a job on the host writes every few minutes and the watcher mounts
@@ -71,7 +71,7 @@ impl ServiceState {
         }
     }
 
-    /// `down` and `undeployed` both mean: not exploitable, the case waits on the service.
+    /// `down` and `undeployed` both mean: no agent work, the case waits on the service.
     pub fn is_down(self) -> bool {
         matches!(self, Self::Down | Self::Undeployed)
     }

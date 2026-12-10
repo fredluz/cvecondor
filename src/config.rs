@@ -189,7 +189,7 @@ pub struct ServiceConfig {
     pub repo: String,
     /// The compose project its containers belong to; default: the repo's own name.
     pub project: Option<String>,
-    /// `false`: never deployed — the case waits on the service, no exploitability claim.
+    /// `false`: never deployed — it gets no agent work, and its case waits on the service.
     pub deployed: Option<bool>,
     /// A running flag for services the state file can't see (another host, a platform).
     /// `true` wins over the file — 'down' only stands when every known place is down and

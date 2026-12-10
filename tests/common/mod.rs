@@ -196,7 +196,7 @@ pub fn network(net: &SharedNet, sources: &[SourceDef]) -> impl Fetch + use<> {
         if net.down.iter().any(|prefix| url.starts_with(prefix.as_str())) {
             return reply(503, Vec::new());
         }
-        if req.method == "PUT" {
+        if req.method == "PUT" || req.method == "PATCH" {
             let body: Value = serde_json::from_slice(req.body.as_deref().unwrap_or_default()).unwrap_or(Value::Null);
             net.writes.push((url.to_string(), body));
             if let Some((status, message)) = net.refuse_merge.clone().filter(|_| url.ends_with("/merge")) {

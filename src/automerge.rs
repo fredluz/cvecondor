@@ -149,6 +149,11 @@ impl PullRequest {
     pub fn short(&self) -> String {
         parse_target(&self.url).map_or_else(|| self.url.clone(), |t| format!("{}/{}#{}", t.owner, t.repo, t.number))
     }
+
+    /// The repository it is in, as `owner/name` (lowercase, how GitHub compares them).
+    pub fn repo_path(&self) -> Option<String> {
+        parse_target(&self.url).map(|t| format!("{}/{}", t.owner, t.repo).to_lowercase())
+    }
 }
 
 /// A state file written before verdicts held bare URLs.
@@ -620,6 +625,55 @@ fn blocked(pr: &mut PullRequest, why: impl Into<String>) {
     pr.eligible_at = None;
 }
 
+/// A pull request that is no longer open, as GitHub says: merged, or closed without a merge.
+fn record_ended(pr: &mut PullRequest, body: &PullBody, now: Timestamp) {
+    pr.state = if body.merged { PrState::Merged } else { PrState::Closed };
+    if body.merged {
+        pr.merged_at.get_or_insert_with(|| iso(now));
+    }
+    pr.blocked = None;
+    pr.eligible_at = None;
+    pr.waiting = None;
+}
+
+/// Closes an open pull request, with no comment (what would be said is the service's state, which a public repo would
+/// read). The branch stays. A pull request someone merged or closed first is recorded as that instead. Without a
+/// token that reaches the repo the pull request stays open, marked as blocked; an error from GitHub changes nothing.
+pub fn close(fetch: &dyn Fetch, settings: &AutoMerge, collectors: &[CollectorConfig], pr: &mut PullRequest, now: Timestamp) -> Result<()> {
+    if pr.state != PrState::Open {
+        return Ok(());
+    }
+    let Some(target) = parse_target(&pr.url) else {
+        blocked(pr, "not a GitHub pull request address");
+        return Ok(());
+    };
+    let repo_path = format!("{}/{}", target.owner, target.repo);
+    let Some((base, token)) = access(settings, collectors, &target.host, &repo_path) else {
+        blocked(pr, format!("no GitHub token is set up for {repo_path}"));
+        return Ok(());
+    };
+    let client = Client { fetch, base, token };
+    let path = format!("/repos/{repo_path}/pulls/{}", target.number);
+    let body: PullBody = client.get(&path)?;
+    pr.checked_at = Some(iso(now));
+    if body.merged || body.state != "open" {
+        record_ended(pr, &body, now);
+        return Ok(());
+    }
+    let request = Request { method: "PATCH".to_string(), body: Some(serde_json::to_vec(&json!({ "state": "closed" }))?), ..Request::get(path.clone()) }
+        .header("Content-Type", "application/json");
+    let res = client.call(request)?;
+    if !res.ok() {
+        let hint = if matches!(res.status, 403 | 404) { " (the token needs write access to Pull requests here)" } else { "" };
+        bail!("PATCH {path}: HTTP {}{hint}", res.status);
+    }
+    pr.state = PrState::Closed;
+    pr.blocked = None;
+    pr.eligible_at = None;
+    pr.waiting = None;
+    Ok(())
+}
+
 /// What a look at a pull request came to.
 #[derive(Debug, Default)]
 pub struct Seen {
@@ -663,13 +717,7 @@ pub fn evaluate(
     let body: PullBody = client.get(&format!("{api}/pulls/{}", target.number))?;
     pr.checked_at = Some(iso(now));
     if body.merged || body.state != "open" {
-        pr.state = if body.merged { PrState::Merged } else { PrState::Closed };
-        if body.merged {
-            pr.merged_at.get_or_insert_with(|| iso(now));
-        }
-        pr.blocked = None;
-        pr.eligible_at = None;
-        pr.waiting = None;
+        record_ended(pr, &body, now);
         return Ok(settled());
     }
     if pr.head.as_deref() != Some(body.head.sha.as_str()) {

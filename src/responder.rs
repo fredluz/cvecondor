@@ -28,6 +28,7 @@ use regex::Regex;
 use crate::config::{Agent, Config, Env, Mode, NotifyEvent, SHIPPED_BRIEF_FILES, empty_responder_env, process_env, read_brief, redact, shipped_brief};
 use crate::fixes::parse_waits;
 use crate::http::{Fetch, Net};
+use crate::matching::place_name;
 use crate::name::{ENV_PREFIX, NAME};
 use crate::notify::{Notice, Notifier};
 use crate::retry::{NO_REPORT, REPORT_INCOMPLETE, UNFINISHED_SAYS};
@@ -224,6 +225,17 @@ fn earlier_run(record: &ResponseRecord) -> String {
     out
 }
 
+/// The places of the case this run leaves out because their service is not running: the brief says so, and that nothing
+/// is done there. Empty when there are none.
+fn left_out(c: &Case) -> String {
+    let Some(places) = c.left_out.as_deref().filter(|p| !p.is_empty()) else { return String::new() };
+    let names: Vec<String> = places.iter().map(|p| place_name(&p.host, &p.r#where)).collect();
+    format!(
+        "\n## Left out of this run\n\nThese places of the case are not part of this run, because their service is not running: {}. The case above lists only the places that are. Do nothing for them: no pull request, no branch, no note, nothing pushed or changed there, and do not look at them. Say in the report's `## Message` that they were left out; they are looked at when their service runs again.\n",
+        names.join(", ")
+    )
+}
+
 /// Triage first: the standing brief, then this case.
 pub fn build_prompt(config: &Config, c: &Case, case_file: &Path, mode: Mode, workdir: &Path, clones: &[String], repos: &[RepoVisibility]) -> Result<String> {
     let r = config.responder.as_ref().ok_or_else(|| anyhow!("no responder configured"))?;
@@ -282,7 +294,7 @@ pub fn build_prompt(config: &Config, c: &Case, case_file: &Path, mode: Mode, wor
         case_json.trim().to_string(),
         "```".to_string(),
     ];
-    Ok(format!("{brief}\n{}{}", rest.join("\n"), on_record(c)))
+    Ok(format!("{brief}\n{}{}{}", rest.join("\n"), left_out(c), on_record(c)))
 }
 
 /// The responder's environment: `base` (the user's), minus every variable the watcher's config reads (tokens, keys)
