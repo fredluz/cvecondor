@@ -1437,52 +1437,129 @@ fn api_running() -> Value {
     ])
 }
 
-/// A case with an open fix pull request whose service is down waits on the service, not on the merge; the
-/// service coming back puts the case back on the wait it had — nothing is dispatched, nothing pings.
-#[test]
-fn a_case_waits_on_a_down_service_and_returns_to_its_wait_when_it_is_back() {
-    let net = Net::new("2026-10-20T00:00:00Z");
-    // Written before the config is built, so the collector's file is where the collector looks.
+/// A harness whose `service-state` file (returned with its path) says the `api` project runs.
+fn service_harness() -> (Harness, common::TempDir, std::path::PathBuf) {
     let dir = common::TempDir::new("cvecondor-test");
     let file = dir.path().join("service-state.json");
-    std::fs::write(&file, json!({ "generatedAt": "2026-10-21T08:00:00Z", "containers": api_stopped() }).to_string()).expect("writes the state file");
     let mut extra = state_config(&file);
     extra.as_object_mut().expect("an object").extend(claude().as_object().expect("an object").clone());
     let config = test_config(extra);
     write_state(&config.state_dir, "inventory.json", &inventory()).expect("writes the inventory");
     let h = Harness {
         config,
-        net: shared(net),
+        net: shared(Net::new("2026-10-20T00:00:00Z")),
         rec: recorder(),
         responded: Arc::default(),
         runs: Arc::default(),
         clock: AtomicI64::new(parse_time("2026-10-21T08:00:00Z").expect("a time").as_millisecond()),
     };
-    h.put_case(api_case(json!({ "state": "handled", "handledBy": "responder", "handledAt": "2026-10-20T10:00:00Z", "targets": ["github repo:acme/api left-pad 1.0.0 (package-lock.json)"] })));
-    // A run that already finished: the fix PR is open, the case waits on the merge.
+    host_says(&h, &file, api_running());
+    (h, dir, file)
+}
+
+/// A service that goes down with a fix pull request open: the watcher does not merge it (it would have, at once),
+/// it closes it with no comment, and the service coming back reopens the case for one run.
+#[test]
+fn a_service_that_goes_down_gets_its_open_fix_pull_request_closed_not_merged_and_one_run_when_it_is_back() {
+    let (h, _dir, file) = service_harness();
+    h.net(|n| github(n, "aaa", green(), json!({})));
+    h.put_case(api_case(json!({ "state": "handled", "handledBy": "responder", "handledAt": "2026-10-20T10:00:00Z" })));
     done(
         &h,
         "CVE-2026-9",
-        "## Message\nUpdated, fix PR open.\n\n```cvecondor-pr\nhttps://github.com/acme/api/pull/42\n```\n",
+        &format!("## Message\nUpdated, fix PR open.\n\n```cvecondor-pr\n{BLOCK_OK}\n```\n"),
         json!({ "path": "update", "why": "fixed release" }),
     );
+    host_says(&h, &file, api_stopped());
+    h.cycle();
+    assert_eq!(writes(&h), vec![(format!("{GH}/pulls/42"), json!({ "state": "closed" }))], "closed, never merged");
+    assert!(h.net.lock().unwrap_or_else(PoisonError::into_inner).requests.iter().all(|u| !u.contains("comments")), "and with no comment");
+    assert_eq!(pull_request(&h).state, cvecondor::automerge::PrState::Closed);
+    let c = &h.cases()["CVE-2026-9"];
+    assert_eq!((c.status(), c.status_reason()), (CaseStatus::Waiting, Some(StatusReason::Service)), "{c:?}");
+    assert_eq!(c.status_detail(), "the service to come back");
+    assert_eq!(c.left_out, Some(vec![api_place()]), "a fresh run is owed: {c:?}");
+    assert!(h.responded().is_empty() && h.told(NotifyEvent::Urgent).is_empty());
+
+    for _ in 0..2 {
+        host_says(&h, &file, api_stopped());
+        h.cycle();
+    }
+    assert_eq!(writes(&h).len(), 1, "nothing more is written while it is down");
+    assert!(h.responded().is_empty());
+
+    host_says(&h, &file, api_running());
+    h.cycle();
+    let responded = h.responded();
+    assert_eq!(responded.len(), 1, "one catch-up run: {responded:?}");
+    assert!(matches("service is back", &h.cases()["CVE-2026-9"].reason), "{:?}", h.cases()["CVE-2026-9"]);
+    h.cycle();
+    assert_eq!(h.responded().len(), 1, "and not again");
+}
+
+/// A fix pull request someone merged before the watcher got to it is recorded as merged, not closed: nothing is owed
+/// for it, and the case goes back to waiting for the inventory to show the fix when the service is back.
+#[test]
+fn a_pull_request_merged_by_hand_while_its_service_is_down_is_recorded_as_merged_and_owes_nothing() {
+    let (h, _dir, file) = service_harness();
+    h.net(|n| github(n, "aaa", green(), json!({ "state": "closed", "merged": true })));
+    h.put_case(api_case(json!({ "state": "handled", "handledBy": "responder", "handledAt": "2026-10-20T10:00:00Z" })));
+    done(
+        &h,
+        "CVE-2026-9",
+        &format!("## Message\nUpdated, fix PR open.\n\n```cvecondor-pr\n{BLOCK_OK}\n```\n"),
+        json!({ "path": "update", "why": "fixed release" }),
+    );
+    host_says(&h, &file, api_stopped());
+    h.cycle();
+    assert!(writes(&h).is_empty(), "nothing is closed or merged by the watcher");
+    assert_eq!(pull_request(&h).state, cvecondor::automerge::PrState::Merged);
+    let c = &h.cases()["CVE-2026-9"];
+    assert_eq!((c.status(), c.status_reason()), (CaseStatus::Waiting, Some(StatusReason::Service)), "{c:?}");
+    assert!(c.left_out.is_none(), "{c:?}");
+
+    host_says(&h, &file, api_running());
+    h.cycle();
+    let c = &h.cases()["CVE-2026-9"];
+    assert_eq!((c.status(), c.status_reason()), (CaseStatus::Waiting, Some(StatusReason::Applied)), "{c:?}");
+    assert!(h.responded().is_empty(), "nothing to run");
+}
+
+/// `cvecondor respond` goes through `prepare_case`: a case whose every place is down is refused, whoever asks.
+#[test]
+fn a_case_whose_every_place_is_down_is_never_prepared_for_a_run() {
+    let (h, _dir, file) = service_harness();
+    host_says(&h, &file, api_stopped());
+    let (inventory, now) = (inventory(), parse_time("2026-10-21T08:06:00Z").expect("a time"));
+    let states = cvecondor::service::service_states(&h.config, &inventory, now);
+    let mut c = api_case(json!({}));
+    let err = cvecondor::watch::prepare_case(&h.config, &mut c, &inventory, &IndexMap::new(), &states, now).expect_err("nothing runs for it");
+    assert!(err.to_string().contains("service is down"), "{err}");
+}
+
+/// A service that stopped and started with nothing collected meanwhile puts the case back on the wait it was in:
+/// nothing for the responder, nothing to say. (A flapping state file must not cost a run each time.)
+#[test]
+fn a_service_that_stops_and_starts_with_nothing_collected_puts_the_case_back_on_its_wait() {
+    let (h, _dir, file) = service_harness();
+    h.put_case(api_case(json!({
+        "state": "handled", "handledBy": "responder", "handledAt": "2026-10-20T10:00:00Z",
+        "triage": { "path": "not-exploitable", "why": "the vulnerable function is never called" },
+        "status": "waiting", "statusReason": "upstream", "statusDetail": "a fixed release upstream",
+        "targets": ["github repo:acme/api left-pad 1.0.0 (package-lock.json)"]
+    })));
+    host_says(&h, &file, api_stopped());
     h.cycle();
     let c = &h.cases()["CVE-2026-9"];
     assert_eq!((c.status(), c.status_reason()), (CaseStatus::Waiting, Some(StatusReason::Service)), "{c:?}");
-    assert_eq!(c.service, Some(cvecondor::service::ServiceState::Down), "{c:?}");
-    assert_eq!(c.status_detail(), "the service to come back");
-    assert_eq!(c.service_prior.as_ref().map(|p| (p.status, p.reason)), Some((CaseStatus::Waiting, StatusReason::User)), "the wait it covers for: {c:?}");
-    assert!(c.pull_requests.as_deref().is_some_and(|prs| prs.len() == 1), "the open PR stays on the case: {c:?}");
+    assert_eq!(c.service_prior.as_ref().map(|p| p.reason), Some(StatusReason::Upstream), "the wait it covers for: {c:?}");
+    assert!(c.left_out.is_none(), "nothing is owed: {c:?}");
 
-    // The service comes back: the case returns to its merge wait — no dispatch, no urgent line.
-    std::fs::write(&file, json!({ "generatedAt": "2026-10-21T08:12:00Z", "containers": api_running() }).to_string()).expect("writes the state file");
-    h.cycle();
+    host_says(&h, &file, api_running());
+    let summary = h.cycle();
     let c = &h.cases()["CVE-2026-9"];
-    assert_eq!(c.status(), CaseStatus::Waiting, "{c:?}");
-    assert_eq!(c.status_reason(), Some(StatusReason::User), "{c:?}");
-    assert!(c.service_prior.is_none(), "the remembered wait is spent: {c:?}");
-    assert_eq!(c.service, Some(cvecondor::service::ServiceState::Running), "{c:?}");
-    assert_eq!(h.responded().len(), 0, "a service back restores the wait; it does not re-dispatch");
+    assert_eq!((c.status(), c.status_reason()), (CaseStatus::Waiting, Some(StatusReason::Upstream)), "{c:?}");
+    assert!(summary.reopened.is_empty() && h.responded().is_empty(), "no run for a flap: {summary:?}");
 }
 
 /// A harness whose `service-state` file says the `api` project runs (the directory holding the file goes with the second value).
@@ -1543,46 +1620,135 @@ fn a_service_the_responder_stopped_reopens_the_case_when_it_is_back() {
     assert!(matches(r"service is back", &c.reason), "{c:?}");
 }
 
-/// A new case on a repo whose service is down is never rated exploitable: it dispatches for the fix
-/// (mode UPDATE), gets "service down" on its targets and waits on the service once handled.
+/// Rewrites the `service-state` file as the host's job would, with `containers` as of the harness clock.
+fn host_says(h: &Harness, file: &Path, containers: Value) {
+    let now = Timestamp::from_millisecond(h.clock.load(Ordering::SeqCst)).expect("a valid time");
+    std::fs::write(file, json!({ "generatedAt": iso(now), "containers": containers }).to_string()).expect("writes the state file");
+}
+
+fn api_place() -> cvecondor::watch::Place {
+    cvecondor::watch::Place { host: "github".into(), r#where: "repo:acme/api".into() }
+}
+
+fn case_of(h: &Harness, id: &str) -> Case {
+    h.cases().into_values().find(|c| c.key.contains(id)).expect("the case exists")
+}
+
+/// A new advisory on a service that is down is recorded by code alone: nothing is dispatched, nobody is told, the case
+/// waits on the service. When the service runs again it is handled once, as a first response.
 #[test]
-fn a_down_service_is_never_called_exploitable_but_still_gets_its_fix() {
-    let dir = common::TempDir::new("cvecondor-test");
-    let file = dir.path().join("service-state.json");
-    std::fs::write(&file, json!({ "generatedAt": "2026-10-21T08:00:00Z", "containers": api_stopped() }).to_string()).expect("writes the state file");
-    let mut extra = state_config(&file);
-    extra.as_object_mut().expect("an object").extend(json!({ "responder": { "agent": "claude" } }).as_object().expect("an object").clone());
-    let config = test_config(extra);
-    write_state(&config.state_dir, "inventory.json", &inventory()).expect("writes the inventory");
-    let h = Harness {
-        config,
-        net: shared(Net::new("2026-10-20T00:00:00Z")),
-        rec: recorder(),
-        responded: Arc::default(),
-        runs: Arc::default(),
-        clock: AtomicI64::new(parse_time("2026-10-21T08:00:00Z").expect("a time").as_millisecond()),
-    };
+fn a_new_advisory_on_a_down_service_is_recorded_and_waits_then_gets_one_run_when_it_is_back() {
+    let (h, _dir, file) = service_harness();
     h.cycle(); // baseline: what the feeds already carry is not news
+    host_says(&h, &file, api_stopped());
     h.net(left_pad_hit);
     h.cycle();
-    let (c, mode) = h.responded().into_iter().find(|(c, _)| c.key.contains("GHSA-d0wn")).expect("the case dispatches");
-    assert_eq!(mode, Mode::Update, "a fix exists: still dispatched for it, {c:?}");
-    assert_eq!(c.service, Some(cvecondor::service::ServiceState::Down), "{c:?}");
-    assert_eq!(c.assessment.as_ref().expect("rated").rating.as_str(), "not a real risk for you", "a down service is never called exploitable: {c:?}");
-    assert!(c.targets.iter().any(|t| t.contains("repo:acme/api") && t.contains("(service down)")), "{:?}", c.targets);
-    let told = h.told(NotifyEvent::Case);
-    assert!(told.iter().all(|n| !n.text.contains("act today") && !n.text.contains("exploitable")), "no urgent line for a down service");
-
-    // The response that opened the fix PR settles it as waiting on the service.
-    done(
-        &h,
-        &c.key,
-        "## Message\nUpdated, fix PR open.\n\n```cvecondor-pr\nhttps://github.com/acme/api/pull/42\n```\n",
-        json!({ "path": "update", "why": "fixed release" }),
-    );
-    h.cycle();
-    let c = &h.cases()[&c.key];
+    let c = case_of(&h, "GHSA-d0wn");
     assert_eq!((c.status(), c.status_reason()), (CaseStatus::Waiting, Some(StatusReason::Service)), "{c:?}");
+    assert_eq!(c.service, Some(cvecondor::service::ServiceState::Down), "{c:?}");
+    assert_eq!(c.left_out, Some(vec![api_place()]), "owed a run for the place: {c:?}");
+    assert!(c.targets.iter().any(|t| t.contains("repo:acme/api")), "its matches are recorded: {:?}", c.targets);
+    assert!(h.responded().is_empty(), "no agent run for a service that is down");
+    assert!(h.told(NotifyEvent::Case).is_empty() && h.told(NotifyEvent::Urgent).is_empty(), "and nobody is told");
+
+    host_says(&h, &file, api_stopped());
+    h.cycle();
+    assert!(h.responded().is_empty(), "still down: still nothing");
+
+    host_says(&h, &file, api_running());
+    h.cycle();
+    let responded = h.responded();
+    assert_eq!(responded.len(), 1, "one run when it is back: {responded:?}");
+    assert_eq!(responded[0].0.key, c.key);
+    assert_eq!(responded[0].0.places, vec![api_place()], "for the place that is back, left out of nothing");
+    assert!(responded[0].0.left_out.is_none(), "{:?}", responded[0].0);
+    h.cycle();
+    assert_eq!(h.responded().len(), 1, "and not again");
+}
+
+/// A repo with no known service state is run for as ever: unknown is treated as running.
+#[test]
+fn a_repo_with_no_known_service_state_is_dispatched_as_always() {
+    let (h, _dir, file) = service_harness();
+    std::fs::remove_file(&file).expect("removes the state file");
+    h.cycle();
+    h.net(left_pad_hit);
+    h.cycle();
+    let responded = h.responded();
+    assert_eq!(responded.len(), 1, "{responded:?}");
+    assert!(responded[0].0.key.contains("GHSA-d0wn"), "{:?}", responded[0].0.key);
+    assert!(responded[0].0.left_out.is_none(), "nothing is left out of it");
+}
+
+/// A failed run waiting for its retry is not retried while the service is down; the retry goes ahead once it is back.
+#[test]
+fn a_retry_waits_for_a_down_service() {
+    let (h, _dir, file) = service_harness();
+    h.cycle();
+    h.put_case(handled("CVE-QUEUED", "plan it", json!({})));
+    failed_response(&h, "CVE-QUEUED", "2026-10-20T17:30:00Z", "You've hit your session limit · resets 7:40pm (UTC)\n");
+    host_says(&h, &file, api_stopped());
+    h.cycle();
+    assert!(h.responded().is_empty(), "its time came, its service is down");
+    assert_eq!(cvecondor::retry::read(&h.config.state_dir).entries.len(), 1, "it stays queued");
+    let c = &h.cases()["CVE-QUEUED"];
+    assert_eq!((c.status(), c.status_reason()), (CaseStatus::Waiting, Some(StatusReason::Service)), "{c:?}");
+
+    host_says(&h, &file, api_running());
+    h.cycle();
+    assert_eq!(h.responded().len(), 1, "the retry runs once it is back");
+    assert!(h.runs.lock().unwrap_or_else(PoisonError::into_inner)[0].retry);
+}
+
+/// A case with places down and places up is run for the up ones, and its brief says which were left out; the left-out
+/// place gets its run when its service is back.
+#[test]
+fn a_case_with_some_places_down_is_run_for_the_up_ones_and_the_rest_when_they_are_back() {
+    let (h, _dir, file) = service_harness();
+    h.cycle();
+    host_says(&h, &file, api_stopped());
+    h.put_case(case(
+        "CVE-MIX",
+        &[("github", "repo:acme/api"), ("web1", "container:api")],
+        json!({
+            "state": "pending", "title": "mixed", "fixAvailable": true,
+            "targets": ["github repo:acme/api left-pad 1.0.0 (package-lock.json)", "web1 container:api node 22.23.2"],
+            "affected": [
+                { "host": "github", "where": "repo:acme/api", "name": "left-pad", "version": "1.0.0" },
+                { "host": "web1", "where": "container:api", "name": "node", "version": "22.23.2" }
+            ]
+        }),
+    ));
+    h.cycle();
+    let responded = h.responded();
+    assert_eq!(responded.len(), 1, "{responded:?}");
+    let run = &responded[0].0;
+    assert_eq!(run.places, vec![cvecondor::watch::Place { host: "web1".into(), r#where: "container:api".into() }], "{run:?}");
+    assert_eq!(run.targets, vec!["web1 container:api node 22.23.2".to_string()], "{run:?}");
+    assert_eq!(run.affected.as_ref().map(Vec::len), Some(1), "{run:?}");
+    assert_eq!(run.left_out, Some(vec![api_place()]), "the brief says what was left out: {run:?}");
+    let file_text = std::fs::read_to_string(cvecondor::watch::case_path(&h.config.state_dir, "CVE-MIX")).expect("the case file");
+    let on_disk: Value = serde_json::from_str(&file_text).expect("json");
+    assert_eq!(on_disk["case"]["places"].as_array().map(Vec::len), Some(1), "{file_text}");
+    assert_eq!(on_disk["case"]["leftOut"].as_array().map(Vec::len), Some(1), "{file_text}");
+    assert!(!on_disk["case"]["targets"].to_string().contains("repo:acme/api"), "{file_text}");
+    let stored = &h.cases()["CVE-MIX"];
+    assert_eq!(stored.places.len(), 2, "the case keeps both places: {stored:?}");
+    assert_eq!(stored.left_out, Some(vec![api_place()]));
+
+    // The run finishes: the case waits; the stopped place stays owed and nothing more starts.
+    done(&h, "CVE-MIX", "## Message\nUpdated; left the stopped one out.\n", json!({ "path": "update", "why": "fixed release" }));
+    host_says(&h, &file, api_stopped());
+    h.cycle();
+    assert_eq!(h.responded().len(), 1);
+    assert_eq!(h.cases()["CVE-MIX"].status(), CaseStatus::Waiting);
+
+    host_says(&h, &file, api_running());
+    h.cycle();
+    let responded = h.responded();
+    assert_eq!(responded.len(), 2, "the place that was left out is run when it is back");
+    assert_eq!(responded[1].0.places.len(), 2, "{:?}", responded[1].0);
+    assert!(responded[1].0.left_out.is_none());
 }
 
 /// A missing or stale state file never marks a service down: the case waits on its merge like always.
@@ -2516,51 +2682,4 @@ fn a_pull_request_the_user_merged_by_hand_settles_the_case() {
     assert_eq!((c.status(), c.status_reason()), (CaseStatus::Waiting, Some(StatusReason::Applied)), "{c:?}");
     assert_eq!(pull_request(&h).state, cvecondor::automerge::PrState::Merged);
     assert!(writes(&h).is_empty());
-}
-
-/// A fix PR that merges while its service is down: the case keeps showing the service hold, and when the service is
-/// back it settles on waiting for the inventory, not on a merge that already happened.
-#[test]
-fn a_pull_request_merged_during_a_service_hold_is_what_the_case_returns_to() {
-    let dir = common::TempDir::new("cvecondor-test");
-    let file = dir.path().join("service-state.json");
-    std::fs::write(&file, json!({ "generatedAt": "2026-10-21T08:00:00Z", "containers": api_stopped() }).to_string()).expect("writes the state file");
-    let mut extra = state_config(&file);
-    extra.as_object_mut().expect("an object").extend(claude().as_object().expect("an object").clone());
-    let config = test_config(extra);
-    write_state(&config.state_dir, "inventory.json", &inventory()).expect("writes the inventory");
-    let h = Harness {
-        config,
-        net: shared(Net::new("2026-10-20T00:00:00Z")),
-        rec: recorder(),
-        responded: Arc::default(),
-        runs: Arc::default(),
-        clock: AtomicI64::new(parse_time("2026-10-21T08:00:00Z").expect("a time").as_millisecond()),
-    };
-    h.net(|n| github(n, "aaa", green(), json!({})));
-    // The release is an hour old at the first look: the pull request waits for it, and merges a day later.
-    h.net(|n| publish(n, "left-pad", &[("1.0.0", "2026-09-01T00:00:00Z"), ("1.0.1", "2026-10-21T07:00:00Z")]));
-    h.put_case(api_case(json!({ "state": "handled", "handledBy": "responder", "handledAt": "2026-10-20T10:00:00Z" })));
-    done(
-        &h,
-        "CVE-2026-9",
-        &format!("## Message\nUpdated, fix PR open.\n\n```cvecondor-pr\n{BLOCK_OK}\n```\n"),
-        json!({ "path": "update", "why": "fixed release" }),
-    );
-    h.cycle();
-    let c = &h.cases()["CVE-2026-9"];
-    assert_eq!((c.status(), c.status_reason()), (CaseStatus::Waiting, Some(StatusReason::Service)), "{c:?}");
-    assert_eq!(c.service_prior.as_ref().map(|p| p.reason), Some(StatusReason::Merge), "{c:?}");
-    h.advance(25 * HOUR);
-    std::fs::write(&file, json!({ "generatedAt": "2026-10-22T09:10:00Z", "containers": api_stopped() }).to_string()).expect("writes the state file");
-    h.cycle();
-    assert_eq!(writes(&h).len(), 1, "it merges while the service is down");
-    let c = &h.cases()["CVE-2026-9"];
-    assert_eq!((c.status(), c.status_reason()), (CaseStatus::Waiting, Some(StatusReason::Service)), "the hold stays visible: {c:?}");
-    assert_eq!(c.service_prior.as_ref().map(|p| p.reason), Some(StatusReason::Applied), "the wait it covers for moved on: {c:?}");
-    std::fs::write(&file, json!({ "generatedAt": "2026-10-22T09:15:00Z", "containers": api_running() }).to_string()).expect("writes the state file");
-    h.cycle();
-    let c = &h.cases()["CVE-2026-9"];
-    assert_eq!((c.status(), c.status_reason()), (CaseStatus::Waiting, Some(StatusReason::Applied)), "{c:?}");
-    assert_eq!(h.responded().len(), 0);
 }
