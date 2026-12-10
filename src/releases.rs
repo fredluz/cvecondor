@@ -28,7 +28,9 @@ use serde_json::Value;
 use crate::automerge::Client;
 use crate::fixes::encode_uri_component;
 use crate::http::{Fetch, Request};
-use crate::manifests::{RepoFindingKind, image_references, names_images, names_versions, parse_repo_file, unresolved_image_references};
+use crate::manifests::{
+    RepoFindingKind, image_references, names_images, names_versions, parse_repo_file, unresolved_dependency_changes, unresolved_image_references,
+};
 use crate::name::USER_AGENT;
 use crate::util::{iso, parse_time};
 
@@ -257,16 +259,19 @@ pub fn read_changes(client: &Client, repo: &str, number: u64, base: &str, head: 
             brought.insert(Release::unreadable(Kind::File, &file.filename, "", "the file could not be read at the pull request's head"));
             continue;
         };
-        let before = if file.status == "added" {
-            BTreeSet::new()
-        } else {
-            let was = file.previous_filename.as_deref().unwrap_or(&file.filename);
-            match client.raw(&format!("{repo}/contents/{}?ref={merge_base}", encode_path(was)))? {
-                Some(old) => versions_in(was, &old, &siblings),
-                None => BTreeSet::new(),
-            }
-        };
+        let was = file.previous_filename.as_deref().unwrap_or(&file.filename);
+        let old = if file.status == "added" { None } else { client.raw(&format!("{repo}/contents/{}?ref={merge_base}", encode_path(was)))? };
+        let before = old.as_deref().map_or_else(BTreeSet::new, |old| versions_in(was, old, &siblings));
         brought.extend(versions_in(&file.filename, &text, &siblings).into_iter().filter(|r| !before.contains(r)));
+        // A dependency moved to a range or a tag installs a release chosen later, which no file here names.
+        for name in unresolved_dependency_changes(&file.filename, old.as_deref().unwrap_or(""), &text, &siblings) {
+            brought.insert(Release::unreadable(
+                Kind::Package,
+                &name,
+                "",
+                format!("{} no longer names one release for it (a range or a tag, resolved when it is installed)", file.filename),
+            ));
+        }
     }
     if brought.len() > MAX_VERSIONS {
         return Ok(vec![Release::unreadable(Kind::File, "the pull request", "", format!("it changes more than {MAX_VERSIONS} versions, too many to look up"))]);
@@ -473,7 +478,7 @@ impl<'a> Registries<'a> {
 
     /// When `release` was published, from its registry. Asked once per version while this lives.
     pub fn lookup(&self, release: &Release) -> Result<Lookup> {
-        let key = format!("{:?}\0{}\0{}\0{}", release.kind, release.source, release.name, release.version);
+        let key = format!("{:?}\0{}\0{}\0{}\0{}", release.kind, release.source, release.name, release.version, release.digest.as_deref().unwrap_or(""));
         if let Some(known) = self.found.borrow().get(&key) {
             return Ok(known.clone());
         }
@@ -717,6 +722,42 @@ mod tests {
         assert_eq!(at("docker.io", "node", "22-alpine", None), Lookup::At(t("2026-12-01T04:00:00Z")), "no digest: the tag's push");
         assert_eq!(at("quay.io", "acme/app", "1", Some("sha256:now")), Lookup::At(Timestamp::from_second(1_796_100_000).expect("a time")));
         assert!(matches!(at("quay.io", "acme/app", "1", Some("sha256:old")), Lookup::Unknown(_)));
+    }
+
+    #[test]
+    fn a_pinned_digest_does_not_borrow_the_answer_for_the_unpinned_tag() {
+        let fetch = |_: Request| reply(json!({ "tag_last_pushed": "2026-10-01T00:00:00Z", "digest": "sha256:now" }));
+        let regs = Registries::new(&fetch);
+        let image = |digest: Option<&str>| Release { digest: digest.map(str::to_string), ..Release::bare(Kind::Image, "docker.io", "node", "22-alpine") };
+        assert!(matches!(regs.lookup(&image(None)).expect("reads"), Lookup::At(_)));
+        assert!(matches!(regs.lookup(&image(Some("sha256:other"))).expect("reads"), Lookup::Unknown(_)), "same tag, a digest the tag does not point at");
+        assert!(matches!(regs.lookup(&image(Some("sha256:now"))).expect("reads"), Lookup::At(_)));
+    }
+
+    #[test]
+    fn a_dependency_moved_to_a_range_is_unresolved_unless_a_lockfile_in_the_change_resolves_it() {
+        let changed = |path: &str, before: &str, after: &str, siblings: &[&str]| {
+            let siblings: Vec<String> = siblings.iter().map(|s| s.to_string()).collect();
+            unresolved_dependency_changes(path, before, after, &siblings)
+        };
+        let pkg = |spec: &str| format!(r#"{{"dependencies": {{"foo": "{spec}", "bar": "^1.0.0"}}}}"#);
+        assert_eq!(changed("package.json", &pkg("1.0.0"), &pkg("^2.0.0"), &["package.json"]), ["foo"]);
+        assert!(changed("package.json", &pkg("1.0.0"), &pkg("2.0.0"), &["package.json"]).is_empty(), "an exact pin is read as a release");
+        assert!(changed("package.json", &pkg("^1.0.0"), &pkg("^1.0.0"), &["package.json"]).is_empty(), "a range nobody touched is not news");
+        assert!(
+            changed("package.json", &pkg("1.0.0"), &pkg("^2.0.0"), &["package.json", "package-lock.json"]).is_empty(),
+            "the lockfile names what it resolves to"
+        );
+        assert_eq!(changed("requirements.txt", "foo==1.0.0\nbar>=1\n", "foo>=2.0\nbar>=1\nbaz\n# c\n-r other.txt\n", &[]), ["baz", "foo"]);
+        assert!(changed("requirements.txt", "foo==1.0.0\n", "foo==2.0.0 ; python_version > '3'\n", &[]).is_empty());
+        let project = |spec: &str| format!("[project]\ndependencies = [\"foo{spec}\"]\n\n[tool.poetry.dependencies]\nbar = \"{spec}\"\npython = \"^3.10\"\n");
+        assert_eq!(changed("pyproject.toml", &project("==1.0.0"), &project(">=2"), &[]), ["bar", "foo"]);
+        assert_eq!(
+            changed("pyproject.toml", &project("==1.0.0"), &project(">=2"), &["other/uv.lock"]).len(),
+            2,
+            "a lockfile in another directory resolves nothing here"
+        );
+        assert!(changed("pyproject.toml", &project("==1.0.0"), &project(">=2"), &["poetry.lock"]).is_empty());
     }
 
     fn reply(body: Value) -> Result<crate::http::Response> {

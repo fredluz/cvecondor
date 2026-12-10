@@ -686,6 +686,90 @@ pub fn names_versions(path: &str) -> bool {
     !is_vendored(path) && !matches!(file_type(path), None | Some(FileType::Platform))
 }
 
+/// What a manifest asks of each dependency: name → (the requirement as written, whether it names one exact release).
+type Specs = HashMap<String, (String, bool)>;
+
+fn package_json_specs(text: &str) -> Specs {
+    let Ok(pkg) = serde_json::from_str::<Value>(text) else { return Specs::new() };
+    let mut out = Specs::new();
+    for field in ["dependencies", "optionalDependencies", "devDependencies"] {
+        for (name, spec) in pkg.get(field).and_then(Value::as_object).into_iter().flatten() {
+            if let Some(spec) = spec.as_str() {
+                let exact = re!(r"^=?v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$").is_match(js_trim(spec));
+                out.insert(name.clone(), (spec.to_string(), exact));
+            }
+        }
+    }
+    out
+}
+
+fn requirements_specs(text: &str) -> Specs {
+    let mut out = Specs::new();
+    for line in split_lines(text) {
+        let line = re!(r"(^|\s)#.*$").replace(line, "");
+        let line = js_trim(line.split(';').next().unwrap_or(""));
+        if line.is_empty() || line.starts_with('-') {
+            continue;
+        }
+        let Some(m) = re!(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*(.*)$").captures(line) else { continue };
+        let rest = m[2].trim();
+        // A URL or a path names its own release; only a bare name or an operator leaves it to the installer.
+        if !(rest.is_empty() || rest.starts_with(['<', '>', '=', '!', '~'])) {
+            continue;
+        }
+        let exact = rest.strip_prefix("==").is_some_and(|v| !v.starts_with('=') && plain_version(v.trim()));
+        out.insert(m[1].to_lowercase(), (rest.to_string(), exact));
+    }
+    out
+}
+
+fn pyproject_specs(text: &str) -> Specs {
+    let mut out = Specs::new();
+    let mut section = String::new();
+    for line in split_lines(text) {
+        if let Some(header) = re!(r"^\s*\[+([^\]]+)\]+").captures(line) {
+            section = header[1].trim().to_lowercase();
+            continue;
+        }
+        for m in re!(r#"["']([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*([<>=!~][^"']*)["']"#).captures_iter(line) {
+            let exact = m[2].strip_prefix("==").is_some_and(|v| !v.starts_with('=') && plain_version(v.trim()));
+            out.insert(m[1].to_lowercase(), (m[2].trim().to_string(), exact));
+        }
+        // Poetry's tables: `name = "^1.2"` or `name = { version = "^1.2", … }`.
+        if section.contains("dependencies")
+            && let Some(m) = re!(r#"^\s*([A-Za-z0-9_.-]+)\s*=\s*(?:"([^"]*)"|\{[^}]*version\s*=\s*"([^"]*)")"#).captures(line)
+            && !m[1].eq_ignore_ascii_case("python")
+        {
+            let spec = m.get(2).or_else(|| m.get(3)).map_or("", |s| s.as_str()).trim().to_string();
+            let exact = plain_version(spec.trim_start_matches("==").trim());
+            out.insert(m[1].to_lowercase(), (spec, exact));
+        }
+    }
+    out
+}
+
+/// The dependencies a manifest changes to something that is not one exact release (a range, a tag), where no lockfile
+/// among `siblings` (the files the change touches) resolves it: the release that gets installed is chosen later, and
+/// nothing in the change names it. `before` is empty for a new file.
+pub fn unresolved_dependency_changes(path: &str, before: &str, after: &str, siblings: &[String]) -> Vec<String> {
+    if is_vendored(path) {
+        return Vec::new();
+    }
+    let (base, dir) = (base_of(path), dir_of(path));
+    let beside = |names: &[&str]| siblings.iter().any(|s| s != path && dir_of(s) == dir && names.contains(&base_of(s)));
+    let read: fn(&str) -> Specs = match file_type(path) {
+        Some(FileType::PackageJson) if !beside(&NPM_LOCKS) => package_json_specs,
+        Some(FileType::Pyproject) if !beside(&["uv.lock", "poetry.lock"]) => pyproject_specs,
+        Some(FileType::Lock) if base.starts_with("requirements") && base.ends_with(".txt") => requirements_specs,
+        _ => return Vec::new(),
+    };
+    let was = read(before);
+    let mut names: Vec<String> =
+        read(after).into_iter().filter(|(name, (spec, exact))| !exact && was.get(name).map(|(s, _)| s) != Some(spec)).map(|(name, _)| name).collect();
+    names.sort();
+    names
+}
+
 /// A Dockerfile or compose file, which names the images the repo runs.
 pub fn names_images(path: &str) -> bool {
     !is_vendored(path) && matches!(file_type(path), Some(FileType::Dockerfile | FileType::Compose))

@@ -2285,6 +2285,25 @@ fn an_image_a_variable_with_no_value_names_is_held() {
 }
 
 #[test]
+fn a_dependency_moved_to_a_range_with_no_lockfile_in_the_change_is_held() {
+    let manifest = |spec: &str| format!(r#"{{"dependencies": {{"left-pad": "{spec}"}}}}"#);
+    let h = pr_harness(json!({}), BLOCK_OK, "aaa", green(), json!({}));
+    h.net(|n| changes(n, "aaa", json!([{ "filename": "package.json", "status": "modified" }]), &[("package.json", manifest("1.0.0"), manifest("^1.0.1"))]));
+    h.cycle();
+    assert!(writes(&h).is_empty());
+    assert!(
+        h.told(NotifyEvent::Urgent)[0].title.contains("npm left-pad") || h.told(NotifyEvent::Urgent)[0].title.contains("left-pad"),
+        "{:?}",
+        h.told(NotifyEvent::Urgent)
+    );
+    // The same bump as an exact pin names the release, which is old enough.
+    let h = pr_harness(json!({}), BLOCK_OK, "aaa", green(), json!({}));
+    h.net(|n| changes(n, "aaa", json!([{ "filename": "package.json", "status": "modified" }]), &[("package.json", manifest("1.0.0"), manifest("1.0.1"))]));
+    h.cycle();
+    assert_eq!(writes(&h).len(), 1);
+}
+
+#[test]
 fn the_age_is_read_once_per_head_and_a_push_is_read_again() {
     let h = pr_harness(json!({}), BLOCK_OK, "aaa", json!([{ "name": "build", "status": "in_progress" }]), json!({}));
     let reads = |h: &Harness, what: &str| h.net.lock().unwrap_or_else(PoisonError::into_inner).requests.iter().filter(|u| u.contains(what)).count();
