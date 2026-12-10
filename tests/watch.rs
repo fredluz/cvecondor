@@ -373,6 +373,32 @@ fn a_handled_case_waiting_for_a_release_reopens_when_it_ships_to_apply_it_and_re
 }
 
 #[test]
+fn a_fixed_release_that_is_out_but_young_keeps_the_case_waiting_with_the_time_it_turns_old_enough() {
+    let (url, mut body) = registry(&["1.0.0", "1.0.1"]);
+    body["time"] = json!({ "1.0.0": "2026-09-01T00:00:00Z", "1.0.1": "2026-10-21T07:00:00Z" });
+    let mut net = Net::new("2026-10-20T00:00:00Z");
+    net.routes.push((url, body));
+    let h = Harness::new(net, claude());
+    h.cycle();
+    h.put_case(case("CVE-2026-9", &[("github", "repo:acme/api")], json!({ "title": "left-pad RCE", "waitingFor": left_pad_wait(), "report": "/tmp/r.md" })));
+    h.cycle(); // 1.0.1 is out, an hour old
+    assert_eq!(h.responded().len(), 0, "a fix younger than the release age is not one to apply yet");
+    let c = &h.cases()["CVE-2026-9"];
+    assert_eq!((c.status(), c.status_reason()), (CaseStatus::Waiting, Some(StatusReason::Upstream)), "{c:?}");
+    assert_eq!(
+        c.status_detail(),
+        "a fixed release old enough to use: npm left-pad 1.0.1 is out but not 24 hours old yet (not before 2026-10-22T07:00:00.000Z)"
+    );
+    h.advance(22 * HOUR);
+    h.cycle();
+    assert_eq!(h.responded().len(), 0, "at 06:30 the next day it is still under 24 hours old");
+    h.advance(HOUR);
+    h.cycle();
+    assert_eq!(h.responded().len(), 1, "a day old: the case reopens to apply it");
+    assert!(h.responded()[0].0.reason.contains("fix shipped: npm left-pad >= 1.0.1 (1.0.1)"));
+}
+
+#[test]
 fn a_fix_osv_names_only_for_another_distro_release_does_not_reopen_the_case() {
     let record = |fixed_for: &[&str]| -> Value {
         let affected: Vec<Value> = ["Debian:12", "Debian:14"]
@@ -1961,10 +1987,47 @@ const GH: &str = "https://api.github.com/repos/acme/api";
 const HOUR: i64 = 3_600_000;
 const BLOCK_OK: &str = "{\"url\": \"https://github.com/acme/api/pull/42\", \"build\": \"ok\", \"tests\": \"ok\"}";
 
+const NPM: &str = "https://registry.npmjs.org";
+
+/// A package-lock v3 with these packages.
+fn lock(packages: &[(&str, &str)]) -> String {
+    let mut all = serde_json::Map::new();
+    all.insert(String::new(), json!({ "name": "api" }));
+    for (name, version) in packages {
+        all.insert(format!("node_modules/{name}"), json!({ "version": version }));
+    }
+    json!({ "lockfileVersion": 3, "packages": all }).to_string()
+}
+
+/// What acme/api#42 changes: these `files` (as GitHub lists them) and, for each `(path, at the merge base, at the head)`,
+/// the file's text. Replaces what was set before.
+fn changes(n: &mut Net, head: &str, files: Value, texts: &[(&str, String, String)]) {
+    n.routes.retain(|(prefix, _)| !prefix.starts_with(&format!("{GH}/pulls/42/files")) && !prefix.starts_with(&format!("{GH}/compare/")));
+    n.raw.retain(|(prefix, _)| !prefix.starts_with(&format!("{GH}/contents/")));
+    n.routes.insert(0, (format!("{GH}/pulls/42/files"), files));
+    n.routes.insert(0, (format!("{GH}/compare/"), json!({ "merge_base_commit": { "sha": "base0" } })));
+    for (path, before, after) in texts {
+        n.raw.push((format!("{GH}/contents/{path}?ref=base0"), before.clone()));
+        n.raw.push((format!("{GH}/contents/{path}?ref={head}"), after.clone()));
+    }
+}
+
+/// When the npm registry says each version of `name` was published.
+fn publish(n: &mut Net, name: &str, versions: &[(&str, &str)]) {
+    let url = format!("{NPM}/{name}");
+    n.routes.retain(|(prefix, _)| *prefix != url);
+    let time: serde_json::Map<String, Value> = versions.iter().map(|(v, at)| (v.to_string(), json!(at))).collect();
+    n.routes.insert(0, (url, json!({ "time": time })));
+}
+
 /// What GitHub answers about acme/api#42: head `head`, these check runs, and `pr` laid over the pull request's fields.
+/// It bumps left-pad from 1.0.0 to 1.0.1, both published long ago unless a test says otherwise.
 fn github(n: &mut Net, head: &str, runs: Value, pr: Value) {
     n.routes.retain(|(prefix, _)| !prefix.starts_with(GH));
-    let mut body = json!({ "state": "open", "merged": false, "draft": false, "mergeable": true, "mergeable_state": "clean", "title": "Bump left-pad to 1.0.1", "head": { "sha": head } });
+    let mut body = json!({
+        "state": "open", "merged": false, "draft": false, "mergeable": true, "mergeable_state": "clean",
+        "title": "Bump left-pad to 1.0.1", "head": { "sha": head }, "base": { "sha": "base0" }
+    });
     body.as_object_mut().expect("an object").extend(pr.as_object().cloned().unwrap_or_default());
     let total = runs.as_array().map_or(0, Vec::len);
     n.routes.push((format!("{GH}/pulls/42/merge"), json!({ "merged": true })));
@@ -1972,6 +2035,15 @@ fn github(n: &mut Net, head: &str, runs: Value, pr: Value) {
     n.routes.push((format!("{GH}/commits/{head}/check-runs"), json!({ "total_count": total, "check_runs": runs })));
     n.routes.push((format!("{GH}/commits/{head}/status"), json!({ "state": "pending", "total_count": 0, "statuses": [] })));
     n.routes.push((GH.to_string(), json!({ "allow_squash_merge": true, "allow_merge_commit": true })));
+    changes(
+        n,
+        head,
+        json!([{ "filename": "package-lock.json", "status": "modified" }]),
+        &[("package-lock.json", lock(&[("left-pad", "1.0.0")]), lock(&[("left-pad", "1.0.1")]))],
+    );
+    if !n.routes.iter().any(|(prefix, _)| *prefix == format!("{NPM}/left-pad")) {
+        publish(n, "left-pad", &[("1.0.0", "2026-09-01T00:00:00Z"), ("1.0.1", "2026-10-01T00:00:00Z")]);
+    }
 }
 
 fn green() -> Value {
@@ -2007,30 +2079,15 @@ fn pull_request(h: &Harness) -> cvecondor::automerge::PullRequest {
 }
 
 #[test]
-fn a_passing_fix_pull_request_merges_itself_after_24_hours_and_a_new_push_restarts_the_wait() {
+fn a_fresh_pull_request_whose_releases_are_old_enough_merges_at_its_first_look() {
     let h = pr_harness(json!({}), BLOCK_OK, "aaa", green(), json!({}));
-    h.cycle(); // the head is first seen at 08:06
-    let c = &h.cases()["CVE-2026-9"];
-    assert_eq!((c.status(), c.status_reason()), (CaseStatus::Waiting, Some(StatusReason::Merge)), "{c:?}");
-    assert!(c.status_detail().contains("(not before 2026-10-22T08:06:00.000Z)"), "{}", c.status_detail());
-    h.advance(23 * HOUR);
-    h.cycle();
-    assert!(writes(&h).is_empty(), "23 hours is not 24");
-    // A push at 07:18 the next day: a new head, a new clock.
-    h.advance(10 * 60_000);
-    h.net(|n| github(n, "bbb", green(), json!({})));
-    h.cycle();
-    h.advance(23 * HOUR);
-    h.cycle();
-    assert!(writes(&h).is_empty(), "the new head has sat 23 hours: {:?}", pull_request(&h));
-    h.advance(2 * HOUR);
-    h.cycle();
+    h.cycle(); // the pull request is minutes old, its release a month
     let sent = writes(&h);
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0].0, format!("{GH}/pulls/42/merge"));
     assert_eq!(
         sent[0].1,
-        json!({ "sha": "bbb", "merge_method": "squash", "commit_title": "Bump left-pad to 1.0.1 (#42)", "commit_message": "" }),
+        json!({ "sha": "aaa", "merge_method": "squash", "commit_title": "Bump left-pad to 1.0.1 (#42)", "commit_message": "" }),
         "only what the change is, for exactly the head that was checked"
     );
     let c = &h.cases()["CVE-2026-9"];
@@ -2043,13 +2100,315 @@ fn a_passing_fix_pull_request_merges_itself_after_24_hours_and_a_new_push_restar
 }
 
 #[test]
+fn a_release_23_hours_old_holds_the_pull_request_and_one_25_hours_old_merges_at_once() {
+    // The first look is at 08:06 on the 21st: 1.0.1 came out at 09:06 the day before.
+    let held = pr_harness(json!({}), BLOCK_OK, "aaa", green(), json!({}));
+    held.net(|n| publish(n, "left-pad", &[("1.0.0", "2026-09-01T00:00:00Z"), ("1.0.1", "2026-10-20T09:06:00Z")]));
+    held.cycle();
+    assert!(writes(&held).is_empty(), "23 hours is not 24");
+    let c = &held.cases()["CVE-2026-9"];
+    assert_eq!((c.status(), c.status_reason()), (CaseStatus::Waiting, Some(StatusReason::Merge)), "{c:?}");
+    assert_eq!(
+        c.status_detail(),
+        "pull request to merge itself: https://github.com/acme/api/pull/42 (npm left-pad 1.0.1 (published 2026-10-20T09:06:00.000Z) is under 24 hours old; not before 2026-10-21T09:06:00.000Z)"
+    );
+    assert!(held.told(NotifyEvent::Urgent).is_empty(), "waiting for a release is not news");
+    // 54 minutes and a cycle later it is 24 hours old, to the minute: no more waiting on anything.
+    held.advance(54 * 60_000);
+    held.cycle();
+    assert_eq!(writes(&held).len(), 1, "{:?}", pull_request(&held));
+    assert_eq!(pull_request(&held).state, cvecondor::automerge::PrState::Merged);
+
+    let old = pr_harness(json!({}), BLOCK_OK, "aaa", green(), json!({}));
+    old.net(|n| publish(n, "left-pad", &[("1.0.0", "2026-09-01T00:00:00Z"), ("1.0.1", "2026-10-20T07:06:00Z")]));
+    old.cycle();
+    assert_eq!(writes(&old).len(), 1, "25 hours is enough, at the first look");
+}
+
+#[test]
+fn a_transitive_lockfile_change_to_a_young_release_holds_the_pull_request() {
+    let h = pr_harness(json!({}), BLOCK_OK, "aaa", green(), json!({}));
+    h.net(|n| {
+        // left-pad is old; it pulls in a new transitive package, released an hour ago.
+        changes(
+            n,
+            "aaa",
+            json!([{ "filename": "package-lock.json", "status": "modified" }]),
+            &[(
+                "package-lock.json",
+                lock(&[("left-pad", "1.0.0"), ("unchanged", "3.0.0")]),
+                lock(&[("left-pad", "1.0.1"), ("@acme/deep", "2.0.0"), ("unchanged", "3.0.0")]),
+            )],
+        );
+        publish(n, "@acme%2Fdeep", &[("2.0.0", "2026-10-21T07:06:00Z")]);
+    });
+    h.cycle();
+    assert!(writes(&h).is_empty());
+    let c = &h.cases()["CVE-2026-9"];
+    assert_eq!((c.status(), c.status_reason()), (CaseStatus::Waiting, Some(StatusReason::Merge)), "{c:?}");
+    assert!(
+        c.status_detail().contains("npm @acme/deep 2.0.0 (published 2026-10-21T07:06:00.000Z) is under 24 hours old; not before 2026-10-22T07:06:00.000Z"),
+        "{}",
+        c.status_detail()
+    );
+    let asked = h.net.lock().unwrap_or_else(PoisonError::into_inner).requests.clone();
+    assert!(!asked.iter().any(|url| url.contains("unchanged")), "what the pull request leaves alone is not looked up: {asked:?}");
+    // A day later it merges.
+    h.advance(24 * HOUR);
+    h.cycle();
+    assert_eq!(writes(&h).len(), 1);
+}
+
+#[test]
+fn a_release_whose_age_cannot_be_read_is_never_merged_and_told_once() {
+    let h = pr_harness(json!({}), BLOCK_OK, "aaa", green(), json!({}));
+    // The registry answers, but has no such version.
+    h.net(|n| publish(n, "left-pad", &[("1.0.0", "2026-09-01T00:00:00Z")]));
+    for _ in 0..3 {
+        h.cycle();
+        h.advance(12 * HOUR);
+    }
+    assert!(writes(&h).is_empty());
+    let told = h.told(NotifyEvent::Urgent);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(
+        told[0].title,
+        "fix pull request acme/api#42 will not merge itself: its release age cannot be established (npm left-pad 1.0.1: the registry lists no publish time for this version)"
+    );
+    let c = &h.cases()["CVE-2026-9"];
+    assert_eq!((c.status(), c.status_reason()), (CaseStatus::Waiting, Some(StatusReason::User)), "{c:?}");
+    // Once the registry has it, the same head merges: the user was told once and is not told again.
+    h.net(|n| publish(n, "left-pad", &[("1.0.0", "2026-09-01T00:00:00Z"), ("1.0.1", "2026-10-01T00:00:00Z")]));
+    h.cycle();
+    assert_eq!(writes(&h).len(), 1);
+    assert_eq!(h.told(NotifyEvent::Urgent).len(), 1);
+}
+
+#[test]
+fn a_registry_that_is_down_is_retried_and_says_nothing() {
+    let h = pr_harness(json!({}), BLOCK_OK, "aaa", green(), json!({}));
+    h.net(|n| n.down.push(NPM.to_string()));
+    h.cycle();
+    assert!(writes(&h).is_empty());
+    assert!(h.told(NotifyEvent::Urgent).is_empty(), "a registry that fails is not news about the pull request");
+    h.net(|n| n.down.clear());
+    h.advance(5 * 60_000);
+    h.cycle();
+    assert_eq!(writes(&h).len(), 1, "the next look merges it");
+}
+
+#[test]
+fn a_docker_base_image_tag_is_held_until_the_tag_was_pushed_a_day_ago() {
+    let h = pr_harness(json!({}), BLOCK_OK, "aaa", green(), json!({}));
+    let hub = "https://hub.docker.com/v2/repositories/library/node/tags";
+    h.net(|n| {
+        changes(
+            n,
+            "aaa",
+            json!([{ "filename": "Dockerfile", "status": "modified" }]),
+            &[(
+                "Dockerfile",
+                "FROM node:22.3.0-alpine AS build\nFROM nginx:1.27\n".to_string(),
+                "FROM node:22.4.0-alpine AS build\nFROM nginx:1.27\n".to_string(),
+            )],
+        );
+        n.routes.insert(0, (format!("{hub}/22.4.0-alpine"), json!({ "tag_last_pushed": "2026-10-20T09:00:00.1Z" })));
+    });
+    h.cycle();
+    assert!(writes(&h).is_empty(), "the tag was pushed 23 hours ago");
+    let c = &h.cases()["CVE-2026-9"];
+    assert!(c.status_detail().contains("image node:22.4.0-alpine (published 2026-10-20T09:00:00.100Z) is under 24 hours old"), "{}", c.status_detail());
+    let asked = h.net.lock().unwrap_or_else(PoisonError::into_inner).requests.clone();
+    assert!(
+        !asked.iter().any(|url| url.starts_with("https://hub.docker.com/") && (url.contains("nginx") || url.contains("22.3.0"))),
+        "an image the Dockerfile still has is not looked up: {asked:?}"
+    );
+    h.advance(HOUR);
+    h.cycle();
+    assert_eq!(writes(&h).len(), 1, "an hour later the tag is a day old");
+    // A moving tag is read again at each look: old when first looked at, pushed again an hour ago at the next.
+    let h = pr_harness(json!({}), BLOCK_OK, "aaa", json!([{ "name": "build", "status": "in_progress" }]), json!({}));
+    h.net(|n| {
+        changes(
+            n,
+            "aaa",
+            json!([{ "filename": "Dockerfile", "status": "modified" }]),
+            &[("Dockerfile", "FROM node:22\n".to_string(), "FROM node:22-alpine\n".to_string())],
+        );
+        n.routes.insert(0, (format!("{hub}/22-alpine"), json!({ "tag_last_pushed": "2026-10-01T00:00:00Z" })));
+    });
+    h.cycle();
+    assert_eq!(pull_request(&h).eligible_at, None, "old enough, only its checks are running");
+    h.net(|n| n.routes.insert(0, (format!("{hub}/22-alpine"), json!({ "tag_last_pushed": "2026-10-21T07:00:00Z" }))));
+    h.advance(HOUR);
+    h.cycle();
+    assert!(writes(&h).is_empty());
+    assert_eq!(pull_request(&h).eligible_at.as_deref(), Some("2026-10-22T07:00:00.000Z"), "pushed again, whatever it was when it was first looked at");
+}
+
+#[test]
+fn a_pull_request_that_only_changes_an_image_digest_is_dated_by_the_digest_not_waved_through() {
+    let hub = "https://hub.docker.com/v2/repositories/library/node/tags/22-alpine";
+    let dockerfile = |digest: &str| format!("FROM node:22-alpine@sha256:{digest}\n");
+    let h = pr_harness(json!({}), BLOCK_OK, "aaa", green(), json!({}));
+    h.net(|n| {
+        changes(n, "aaa", json!([{ "filename": "Dockerfile", "status": "modified" }]), &[("Dockerfile", dockerfile("old"), dockerfile("new"))]);
+        // The tag has moved on again since: the new digest is not the one the registry dates.
+        n.routes.insert(0, (hub.to_string(), json!({ "tag_last_pushed": "2026-10-01T00:00:00Z", "digest": "sha256:newer" })));
+    });
+    h.cycle();
+    assert!(writes(&h).is_empty());
+    let told = h.told(NotifyEvent::Urgent);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].title.contains("image node:22-alpine@sha256:new") && told[0].title.contains("no longer points at the pinned digest"), "{}", told[0].title);
+    // Once the tag points at it, it is dated by the tag's push.
+    h.net(|n| n.routes.insert(0, (hub.to_string(), json!({ "tag_last_pushed": "2026-10-01T00:00:00Z", "digest": "sha256:new" }))));
+    h.advance(HOUR);
+    h.cycle();
+    assert_eq!(writes(&h).len(), 1);
+}
+
+#[test]
+fn an_image_a_variable_with_no_value_names_is_held() {
+    let h = pr_harness(json!({}), BLOCK_OK, "aaa", green(), json!({}));
+    h.net(|n| {
+        changes(
+            n,
+            "aaa",
+            json!([{ "filename": "docker-compose.yml", "status": "modified" }]),
+            &[("docker-compose.yml", "services:\n  app:\n    image: acme/app:1\n".to_string(), "services:\n  app:\n    image: ${APP_IMAGE}\n".to_string())],
+        );
+    });
+    h.cycle();
+    assert!(writes(&h).is_empty());
+    assert!(h.told(NotifyEvent::Urgent)[0].title.contains("image ${APP_IMAGE}: the image is named by a variable"), "{:?}", h.told(NotifyEvent::Urgent));
+}
+
+#[test]
+fn a_deleted_lockfile_does_not_hide_the_manifest_that_names_a_young_release() {
+    let manifest = |version: &str| format!(r#"{{"dependencies": {{"left-pad": "{version}"}}}}"#);
+    let h = pr_harness(json!({}), BLOCK_OK, "aaa", green(), json!({}));
+    h.net(|n| {
+        changes(
+            n,
+            "aaa",
+            json!([{ "filename": "package.json", "status": "modified" }, { "filename": "package-lock.json", "status": "removed" }]),
+            &[("package.json", manifest("1.0.0"), manifest("1.0.1"))],
+        );
+        publish(n, "left-pad", &[("1.0.0", "2026-09-01T00:00:00.000Z"), ("1.0.1", "2026-10-21T07:00:00.000Z")]);
+    });
+    h.cycle();
+    assert!(writes(&h).is_empty(), "the lockfile is gone, so the manifest's pin is what is installed");
+    assert!(h.told(NotifyEvent::Urgent).is_empty(), "a young release only waits");
+    h.advance(24 * HOUR);
+    h.cycle();
+    assert_eq!(writes(&h).len(), 1);
+}
+
+#[test]
+fn a_dependency_moved_to_a_range_with_no_lockfile_in_the_change_is_held() {
+    let manifest = |spec: &str| format!(r#"{{"dependencies": {{"left-pad": "{spec}"}}}}"#);
+    let h = pr_harness(json!({}), BLOCK_OK, "aaa", green(), json!({}));
+    h.net(|n| changes(n, "aaa", json!([{ "filename": "package.json", "status": "modified" }]), &[("package.json", manifest("1.0.0"), manifest("^1.0.1"))]));
+    h.cycle();
+    assert!(writes(&h).is_empty());
+    assert!(
+        h.told(NotifyEvent::Urgent)[0].title.contains("npm left-pad") || h.told(NotifyEvent::Urgent)[0].title.contains("left-pad"),
+        "{:?}",
+        h.told(NotifyEvent::Urgent)
+    );
+    // The same bump as an exact pin names the release, which is old enough.
+    let h = pr_harness(json!({}), BLOCK_OK, "aaa", green(), json!({}));
+    h.net(|n| changes(n, "aaa", json!([{ "filename": "package.json", "status": "modified" }]), &[("package.json", manifest("1.0.0"), manifest("1.0.1"))]));
+    h.cycle();
+    assert_eq!(writes(&h).len(), 1);
+}
+
+#[test]
+fn the_age_is_read_once_per_head_and_a_push_is_read_again() {
+    let h = pr_harness(json!({}), BLOCK_OK, "aaa", json!([{ "name": "build", "status": "in_progress" }]), json!({}));
+    let reads = |h: &Harness, what: &str| h.net.lock().unwrap_or_else(PoisonError::into_inner).requests.iter().filter(|u| u.contains(what)).count();
+    h.cycle();
+    h.advance(HOUR);
+    h.cycle();
+    h.advance(HOUR);
+    h.cycle();
+    assert_eq!(
+        (reads(&h, "/compare/"), reads(&h, "/pulls/42/files"), reads(&h, "/contents/package-lock.json?ref=aaa")),
+        (1, 1, 1),
+        "what a head changes is read once"
+    );
+    assert_eq!(reads(&h, NPM), 1, "and a release already known to be old is not asked about again");
+    // A push is a new head: what it moves to is read again, here a release from a minute ago.
+    h.net(|n| {
+        github(n, "bbb", json!([{ "name": "build", "status": "in_progress" }]), json!({}));
+        changes(
+            n,
+            "bbb",
+            json!([{ "filename": "package-lock.json", "status": "modified" }]),
+            &[("package-lock.json", lock(&[("left-pad", "1.0.0")]), lock(&[("left-pad", "1.0.2")]))],
+        );
+        publish(n, "left-pad", &[("1.0.0", "2026-09-01T00:00:00Z"), ("1.0.1", "2026-10-01T00:00:00Z"), ("1.0.2", "2026-10-21T08:00:00Z")]);
+    });
+    h.advance(HOUR);
+    h.cycle();
+    assert_eq!(reads(&h, "/contents/package-lock.json?ref=bbb"), 1);
+    let c = &h.cases()["CVE-2026-9"];
+    assert!(c.status_detail().contains("npm left-pad 1.0.2 (published 2026-10-21T08:00:00.000Z) is under 24 hours old"), "{}", c.status_detail());
+}
+
+#[test]
+fn the_release_age_is_the_one_the_config_names_and_afterhours_is_the_same_setting() {
+    // 1.0.1 came out 25 hours before the first look.
+    for key in ["minReleaseAgeHours", "afterHours"] {
+        let h = pr_harness(json!({ "autoMerge": { key: 48 } }), BLOCK_OK, "aaa", green(), json!({}));
+        h.net(|n| publish(n, "left-pad", &[("1.0.0", "2026-09-01T00:00:00Z"), ("1.0.1", "2026-10-20T07:06:00Z")]));
+        h.cycle();
+        assert!(writes(&h).is_empty(), "{key}: 25 hours is not 48");
+        assert!(h.cases()["CVE-2026-9"].status_detail().contains("is under 48 hours old; not before 2026-10-22T07:06:00.000Z"), "{key}");
+        h.advance(23 * HOUR);
+        h.cycle();
+        assert_eq!(writes(&h).len(), 1, "{key}");
+    }
+}
+
+#[test]
+fn a_file_cvecondor_cannot_read_is_not_a_release_it_can_age() {
+    // A pull request that changes only a build file of an ecosystem it does not read has nothing to check.
+    let h = pr_harness(json!({}), BLOCK_OK, "aaa", green(), json!({}));
+    h.net(|n| changes(n, "aaa", json!([{ "filename": "pom.xml", "status": "modified" }, { "filename": "README.md", "status": "modified" }]), &[]));
+    h.cycle();
+    assert!(writes(&h).is_empty());
+    assert!(
+        h.told(NotifyEvent::Urgent)[0].title.ends_with("(the pull request: it changes no file that CVECondor reads package or image versions from)"),
+        "{:?}",
+        h.told(NotifyEvent::Urgent)
+    );
+}
+
+#[test]
+fn a_pull_request_that_only_drops_or_merges_entries_brings_in_nothing_to_age() {
+    let h = pr_harness(json!({}), BLOCK_OK, "aaa", green(), json!({}));
+    h.net(|n| {
+        changes(
+            n,
+            "aaa",
+            json!([{ "filename": "package-lock.json", "status": "modified" }]),
+            &[("package-lock.json", lock(&[("left-pad", "1.0.0"), ("right-pad", "2.0.0")]), lock(&[("left-pad", "1.0.0")]))],
+        );
+        // Nothing may be asked of a registry for what was already there.
+        n.down.push(NPM.to_string());
+    });
+    h.cycle();
+    assert_eq!(writes(&h).len(), 1, "{:?}", pull_request(&h));
+}
+
+#[test]
 fn a_repo_without_squash_gets_a_merge_commit_with_the_default_message() {
-    let h = pr_harness(json!({ "autoMerge": { "afterHours": 1 } }), BLOCK_OK, "aaa", json!([]), json!({}));
+    let h = pr_harness(json!({}), BLOCK_OK, "aaa", json!([]), json!({}));
     h.net(|n| n.routes.last_mut().expect("the repo").1 = json!({ "allow_squash_merge": false, "allow_merge_commit": true }));
     h.cycle();
-    h.advance(2 * HOUR);
-    h.cycle();
-    assert_eq!(writes(&h)[0].1, json!({ "sha": "aaa", "merge_method": "merge" }), "a repo with no checks passes, and afterHours is configurable");
+    assert_eq!(writes(&h)[0].1, json!({ "sha": "aaa", "merge_method": "merge" }), "a repo with no checks passes");
 }
 
 #[test]
@@ -2070,7 +2429,7 @@ fn a_failing_pull_request_is_told_once_per_head_and_waits_on_the_user() {
     }
     assert_eq!(h.told(NotifyEvent::Urgent).len(), 1);
     assert!(writes(&h).is_empty(), "never merged while red");
-    // A push that is red again is news; one that passes goes back to waiting out its 24 hours.
+    // A push that is red again is news; one that passes merges at once, its releases being old enough.
     h.net(|n| github(n, "bbb", red(), json!({})));
     h.advance(12 * HOUR);
     h.cycle();
@@ -2079,11 +2438,9 @@ fn a_failing_pull_request_is_told_once_per_head_and_waits_on_the_user() {
     h.advance(12 * HOUR);
     h.cycle();
     assert_eq!(h.told(NotifyEvent::Urgent).len(), 2);
+    assert_eq!(writes(&h).len(), 1, "passing again, it merges at once");
     let c = &h.cases()["CVE-2026-9"];
-    assert_eq!((c.status(), c.status_reason()), (CaseStatus::Waiting, Some(StatusReason::Merge)), "{c:?}");
-    h.advance(25 * HOUR);
-    h.cycle();
-    assert_eq!(writes(&h).len(), 1, "passing again, it merges");
+    assert_eq!((c.status(), c.status_reason()), (CaseStatus::Waiting, Some(StatusReason::Applied)), "{c:?}");
 }
 
 #[test]
@@ -2095,14 +2452,12 @@ fn a_draft_a_conflict_and_a_refused_merge_each_fail_and_are_told() {
     h.advance(HOUR);
     h.cycle();
     assert!(h.told(NotifyEvent::Urgent)[1].title.ends_with("it conflicts with the base branch"));
-    // Clean again, 24 hours on, but the token may not merge.
+    // Clean again, but the token may not merge.
     h.net(|n| {
         github(n, "ccc", green(), json!({}));
         n.refuse_merge = Some((403, "Resource not accessible by personal access token".to_string()));
     });
     h.advance(HOUR);
-    h.cycle();
-    h.advance(25 * HOUR);
     h.cycle();
     h.advance(HOUR);
     h.cycle();
@@ -2183,6 +2538,8 @@ fn a_pull_request_merged_during_a_service_hold_is_what_the_case_returns_to() {
         clock: AtomicI64::new(parse_time("2026-10-21T08:00:00Z").expect("a time").as_millisecond()),
     };
     h.net(|n| github(n, "aaa", green(), json!({})));
+    // The release is an hour old at the first look: the pull request waits for it, and merges a day later.
+    h.net(|n| publish(n, "left-pad", &[("1.0.0", "2026-09-01T00:00:00Z"), ("1.0.1", "2026-10-21T07:00:00Z")]));
     h.put_case(api_case(json!({ "state": "handled", "handledBy": "responder", "handledAt": "2026-10-20T10:00:00Z" })));
     done(
         &h,

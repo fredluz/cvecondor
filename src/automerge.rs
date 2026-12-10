@@ -1,15 +1,16 @@
 // Copyright 2026 The CVECondor Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! A passing fix pull request merges itself once it has sat long enough (`autoMerge.afterHours`, 24 by default:
-//! a poisoned release is usually caught and pulled within a day). The responder opens the pull request and records
-//! it, with its own build and test verdict, in a `cvecondor-pr` report block; every cycle the watcher decides for
-//! each recorded pull request that is still open: merge, wait, fail (the user is told, once per head) or hold
-//! (never merged, nothing failed: automatic merging is off, or no verdict was recorded).
+//! A passing fix pull request merges itself once every package and image version it moves to was published at least
+//! `autoMerge.minReleaseAgeHours` ago (24 by default: a poisoned release is usually caught and pulled within a day).
+//! The responder opens the pull request and records it, with its own build and test verdict, in a `cvecondor-pr`
+//! report block; every cycle the watcher decides for each recorded pull request that is still open: merge, wait, fail
+//! (the user is told, once per head) or hold (never merged, nothing failed: automatic merging is off, or no verdict
+//! was recorded).
 //!
-//! The clock starts when the watcher first sees a head commit: a commit's own date can be old (a rebase or a
-//! cherry-pick keeps it), but a head the watcher has not seen before cannot have been pushed before it saw it, so
-//! the wait is never shorter than `afterHours` since that push. A new push is a new head and restarts it.
+//! The watcher does not trust the responder's choice of versions: it reads the versions the pull request moves to
+//! from its own files and asks each one's registry when it was published (`releases.rs`). The pull request's own
+//! age does not matter: a passing pull request whose releases are all old enough merges at the next look.
 
 use std::sync::LazyLock;
 
@@ -22,18 +23,20 @@ use serde_json::{Value, json};
 use crate::config::{CollectorConfig, GithubCollector};
 use crate::http::{Fetch, Request, Response};
 use crate::name::{NAME, USER_AGENT};
+use crate::releases::{self, Age, Registries, Release, Releases, hours_text};
 use crate::state::glob_match;
-use crate::util::{iso, parse_time};
+use crate::util::iso;
 use crate::watch::StatusReason;
 
-pub const DEFAULT_AFTER_HOURS: f64 = 24.0;
+pub const DEFAULT_MIN_RELEASE_AGE_HOURS: f64 = 24.0;
 
 /// `autoMerge` in the config: on by default.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AutoMerge {
     pub enabled: bool,
-    /// How long a head commit must have sat before the pull request merges.
-    pub after_hours: f64,
+    /// How old every release a pull request moves to must be before it merges. Also what the responder is told to
+    /// choose, and what a fix the case waits for must be.
+    pub min_release_age_hours: f64,
     /// Repos (`owner/name` globs) whose pull requests are left to the user.
     pub except: Vec<String>,
     /// A token that may merge; absent: the token of the GitHub collector that covers the repo.
@@ -42,13 +45,13 @@ pub struct AutoMerge {
 
 impl Default for AutoMerge {
     fn default() -> Self {
-        Self { enabled: true, after_hours: DEFAULT_AFTER_HOURS, except: Vec::new(), token: None }
+        Self { enabled: true, min_release_age_hours: DEFAULT_MIN_RELEASE_AGE_HOURS, except: Vec::new(), token: None }
     }
 }
 
 impl AutoMerge {
-    pub fn wait_ms(&self) -> i64 {
-        (self.after_hours * 3_600_000.0) as i64
+    pub fn min_age_ms(&self) -> i64 {
+        (self.min_release_age_hours * 3_600_000.0) as i64
     }
 
     /// Whether this repo's pull requests may merge by themselves.
@@ -113,16 +116,20 @@ pub struct PullRequest {
     pub verdict: Option<Verdict>,
     #[serde(skip_serializing_if = "PrState::is_open")]
     pub state: PrState,
-    /// The head commit last seen, and when it was first seen: the start of the wait.
+    /// The head commit last seen: what was checked, and what a merge names.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub head_seen_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub checked_at: Option<String>,
-    /// When the wait ends, while the pull request is passing.
+    /// The versions it moves to at that head, with their publish times (`releases.rs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub releases: Option<Releases>,
+    /// When the releases it moves to are old enough, while it is waiting on that.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eligible_at: Option<String>,
+    /// What a passing pull request is waiting for, in words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<String>,
     /// Why it will not merge by itself, in words: waits on the user.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocked: Option<String>,
@@ -149,7 +156,7 @@ impl PullRequest {
 #[serde(untagged)]
 enum Stored {
     Url(String),
-    Full(PullRequest),
+    Full(Box<PullRequest>),
 }
 
 /// For `pullRequests` and `prs` in state files, which held URLs before pull requests carried a verdict.
@@ -158,7 +165,7 @@ pub fn lenient<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<Ve
         list.into_iter()
             .map(|s| match s {
                 Stored::Url(url) => PullRequest::new(url),
-                Stored::Full(pr) => pr,
+                Stored::Full(pr) => *pr,
             })
             .collect()
     }))
@@ -226,8 +233,8 @@ pub fn waiting_on(prs: &[PullRequest]) -> Option<(StatusReason, String)> {
     }
     let list: Vec<String> = open
         .iter()
-        .map(|p| match &p.eligible_at {
-            Some(at) => format!("{} (not before {at})", p.url),
+        .map(|p| match &p.waiting {
+            Some(what) => format!("{} ({what})", p.url),
             None => format!("{} (not checked yet)", p.url),
         })
         .collect();
@@ -258,32 +265,48 @@ pub struct Facts {
     pub checks: Checks,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Why {
-    /// Younger than `afterHours`.
-    Age,
+    /// A release it moves to is younger than `minReleaseAgeHours`; it turns old enough at `until`.
+    Release {
+        until: Timestamp,
+        what: String,
+    },
     Checks,
     /// GitHub has not yet worked out whether it merges cleanly.
     Mergeability,
+    /// The head moved while merging: the next look decides again.
+    Pushed,
+}
+
+impl Why {
+    /// For `status`: what the pull request is waiting for.
+    fn text(&self, min_hours: f64) -> String {
+        match self {
+            Self::Release { until, what } => format!("{what} is under {} old; not before {}", hours_text(min_hours), iso(*until)),
+            Self::Checks => "its checks are still running".to_string(),
+            Self::Mergeability => "GitHub has not worked out whether it merges cleanly".to_string(),
+            Self::Pushed => "it was pushed to while merging; looked at again next time".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Decision {
     Merge,
     Wait(Why),
-    /// It will not merge by itself and the user hears of it: CI red, new failures, a conflict, a draft.
+    /// It will not merge by itself and the user hears of it: CI red, new failures, a conflict, a draft, a release
+    /// whose age cannot be established.
     Fail(String),
     /// It will not merge by itself; nothing failed.
     Hold(String),
 }
 
 impl Decision {
-    pub fn describe(&self) -> String {
+    pub fn describe(&self, min_hours: f64) -> String {
         match self {
             Self::Merge => "would merge".to_string(),
-            Self::Wait(Why::Age) => "would wait: it has not sat long enough".to_string(),
-            Self::Wait(Why::Checks) => "would wait: its checks are still running".to_string(),
-            Self::Wait(Why::Mergeability) => "would wait: GitHub has not worked out whether it merges cleanly".to_string(),
+            Self::Wait(why) => format!("would wait: {}", why.text(min_hours)),
             Self::Fail(why) => format!("would not merge, and the user would be told: {why}"),
             Self::Hold(why) => format!("would not merge, and nothing would be told: {why}"),
         }
@@ -295,41 +318,44 @@ static ADVISORY_ID: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid regex")
 });
 
-/// Merge, wait, fail or hold, at this moment, for a pull request that is open. `seen`: when this head was first seen.
-pub fn decide(facts: &Facts, verdict: Option<Verdict>, seen: Timestamp, now: Timestamp, wait_ms: i64) -> Decision {
+/// Merge, wait, fail or hold, at this moment, for a pull request that is open. `age` says whether every release it
+/// moves to is old enough; it is asked only once nothing cheaper has decided (it reads files and registries).
+pub fn decide(facts: &Facts, verdict: Option<Verdict>, age: impl FnOnce() -> Result<Age>) -> Result<Decision> {
     if facts.draft {
-        return Decision::Fail("it is still a draft".to_string());
+        return Ok(Decision::Fail("it is still a draft".to_string()));
     }
     if facts.mergeable == Some(false) || facts.mergeable_state == "dirty" {
-        return Decision::Fail("it conflicts with the base branch".to_string());
+        return Ok(Decision::Fail("it conflicts with the base branch".to_string()));
     }
     if let Checks::Failing(names) = &facts.checks {
-        return Decision::Fail(format!("CI is red: {}", names.join(", ")));
+        return Ok(Decision::Fail(format!("CI is red: {}", names.join(", "))));
     }
     match verdict {
-        Some(Verdict { build: Step::Failed, .. }) => return Decision::Fail("the responder's build failed".to_string()),
-        Some(Verdict { tests: Step::Failed, .. }) => return Decision::Fail("the responder found test failures the base branch does not have".to_string()),
+        Some(Verdict { build: Step::Failed, .. }) => return Ok(Decision::Fail("the responder's build failed".to_string())),
+        Some(Verdict { tests: Step::Failed, .. }) => return Ok(Decision::Fail("the responder found test failures the base branch does not have".to_string())),
         Some(_) => {}
-        None => return Decision::Hold("no build and test verdict was recorded".to_string()),
+        None => return Ok(Decision::Hold("no build and test verdict was recorded".to_string())),
     }
     if ADVISORY_ID.is_match(&facts.title) {
-        return Decision::Hold("its title names an advisory, and the merge commit would carry it".to_string());
+        return Ok(Decision::Hold("its title names an advisory, and the merge commit would carry it".to_string()));
     }
-    if now.as_millisecond() < seen.as_millisecond().saturating_add(wait_ms) {
-        return Decision::Wait(Why::Age);
+    match age()? {
+        Age::Old => {}
+        Age::Younger { until, what } => return Ok(Decision::Wait(Why::Release { until, what })),
+        Age::Unread(why) => return Ok(Decision::Fail(why)),
     }
     if facts.checks == Checks::Pending {
-        return Decision::Wait(Why::Checks);
+        return Ok(Decision::Wait(Why::Checks));
     }
     if facts.mergeable.is_none() || facts.mergeable_state == "unknown" {
-        return Decision::Wait(Why::Mergeability);
+        return Ok(Decision::Wait(Why::Mergeability));
     }
-    match facts.mergeable_state.as_str() {
+    Ok(match facts.mergeable_state.as_str() {
         "blocked" => Decision::Fail("the repo's rules block the merge (a required review or check?)".to_string()),
         "behind" => Decision::Fail("the branch is behind its base and the repo's rules require it up to date".to_string()),
         "unstable" => Decision::Fail("GitHub reports a failing check".to_string()),
         _ => Decision::Merge,
-    }
+    })
 }
 
 // ---------- GitHub ----------
@@ -380,7 +406,7 @@ fn access(settings: &AutoMerge, collectors: &[CollectorConfig], host: &str, repo
     Some((base, token))
 }
 
-struct Client<'a> {
+pub struct Client<'a> {
     fetch: &'a dyn Fetch,
     base: String,
     token: String,
@@ -389,11 +415,13 @@ struct Client<'a> {
 impl Client<'_> {
     fn call(&self, request: Request) -> Result<Response> {
         let url = format!("{}{}", self.base, request.url);
-        let request = Request { url, ..request }
+        let mut request = Request { url, ..request }
             .header("Authorization", format!("Bearer {}", self.token))
-            .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
             .header("User-Agent", USER_AGENT);
+        if !request.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept")) {
+            request = request.header("Accept", "application/vnd.github+json");
+        }
         let method = request.method.clone();
         let path = request.url.strip_prefix(&self.base).unwrap_or(&request.url).split('?').next().unwrap_or("").to_string();
         let res = self.fetch.fetch(request)?;
@@ -403,7 +431,7 @@ impl Client<'_> {
         Ok(res)
     }
 
-    fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
+    pub(crate) fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
         let res = self.call(Request::get(path))?;
         if !res.ok() {
             let hint = if matches!(res.status, 403 | 404) { " (can the token read pull requests, checks and statuses here?)" } else { "" };
@@ -411,10 +439,23 @@ impl Client<'_> {
         }
         res.json()
     }
+
+    /// A file's text. `None`: there is no such file at that commit.
+    pub(crate) fn raw(&self, path: &str) -> Result<Option<String>> {
+        let res = self.call(Request::get(path).header("Accept", "application/vnd.github.raw+json"))?;
+        if res.status == 404 {
+            return Ok(None);
+        }
+        if !res.ok() {
+            bail!("GET {}: HTTP {} (can the token read the repo's contents?)", path.split('?').next().unwrap_or(path), res.status);
+        }
+        Ok(Some(res.text()))
+    }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct Head {
+    #[serde(default)]
     sha: String,
 }
 
@@ -432,6 +473,8 @@ struct PullBody {
     #[serde(default)]
     title: String,
     head: Head,
+    #[serde(default)]
+    base: Head,
 }
 
 #[derive(Deserialize)]
@@ -585,13 +628,23 @@ pub struct Seen {
     /// What was decided; `None` when it was settled before deciding (merged or closed by someone, automatic merging
     /// off, no token).
     pub decision: Option<Decision>,
+    /// The versions it moves to, as read, when the decision got as far as reading them.
+    pub releases: Vec<Release>,
 }
 
 /// Looks at one pull request now and does what the decision says, recording it on the pull request: merged, closed,
-/// when it becomes eligible, why it will not merge by itself. A failing head comes back as an `Alert` the caller
-/// sends and then records in `alerted_head`. An error (the network, GitHub refusing a read) changes nothing.
-/// `dry_run`: everything is read, nothing is merged (a `Merge` decision comes back as it is).
-pub fn evaluate(fetch: &dyn Fetch, settings: &AutoMerge, collectors: &[CollectorConfig], pr: &mut PullRequest, now: Timestamp, dry_run: bool) -> Result<Seen> {
+/// when its releases are old enough, why it will not merge by itself. A failing head comes back as an `Alert` the
+/// caller sends and then records in `alerted_head`. An error (the network, GitHub or a registry refusing a read)
+/// changes nothing. `dry_run`: everything is read, nothing is merged (a `Merge` decision comes back as it is).
+pub fn evaluate(
+    fetch: &dyn Fetch,
+    registries: &Registries,
+    settings: &AutoMerge,
+    collectors: &[CollectorConfig],
+    pr: &mut PullRequest,
+    now: Timestamp,
+    dry_run: bool,
+) -> Result<Seen> {
     let settled = Seen::default;
     if pr.state != PrState::Open {
         return Ok(settled());
@@ -616,14 +669,14 @@ pub fn evaluate(fetch: &dyn Fetch, settings: &AutoMerge, collectors: &[Collector
         }
         pr.blocked = None;
         pr.eligible_at = None;
+        pr.waiting = None;
         return Ok(settled());
     }
     if pr.head.as_deref() != Some(body.head.sha.as_str()) {
         pr.head = Some(body.head.sha.clone());
-        pr.head_seen_at = Some(iso(now));
+        pr.releases = None;
         pr.eligible_at = None;
     }
-    let seen = pr.head_seen_at.as_deref().and_then(parse_time).unwrap_or(now);
     if !settings.enabled {
         blocked(pr, "automatic merging is off");
         return Ok(settled());
@@ -635,28 +688,47 @@ pub fn evaluate(fetch: &dyn Fetch, settings: &AutoMerge, collectors: &[Collector
     let checks = if body.draft { Checks::None } else { checks_of(&client, &api, &body.head.sha)? };
     let facts =
         Facts { draft: body.draft, head: body.head.sha.clone(), title: body.title, mergeable: body.mergeable, mergeable_state: body.mergeable_state, checks };
-    let eligible = iso(Timestamp::from_millisecond(seen.as_millisecond().saturating_add(settings.wait_ms()))?);
-    // A dry run does not count the age: it says what else would stop the merge.
-    let counted = if dry_run { Timestamp::from_millisecond(now.as_millisecond().saturating_sub(settings.wait_ms()))? } else { seen };
-    let decision = match decide(&facts, pr.verdict, counted, now, settings.wait_ms()) {
+    // What it moves to is read once per head; the publish times still unknown, and every image's (a tag can be pushed
+    // again), are asked again at each look. What was read stays on the pull request even when a registry fails.
+    let mut reading = pr.releases.clone().filter(|r| r.head == facts.head);
+    let min_age_ms = settings.min_age_ms();
+    let decided = decide(&facts, pr.verdict, || {
+        if reading.is_none() {
+            let items = releases::read_changes(&client, &api, target.number, &body.base.sha, &facts.head)?;
+            reading = Some(Releases { head: facts.head.clone(), items });
+        }
+        let read = reading.as_mut().expect("read above");
+        registries.resolve(&mut read.items)?;
+        Ok(releases::assess(&read.items, now, min_age_ms))
+    });
+    pr.releases = reading;
+    let seen_releases = pr.releases.as_ref().map(|r| r.items.clone()).unwrap_or_default();
+    let decision = match decided? {
         Decision::Merge if !dry_run => match merge(&client, &api, target.number, &facts)? {
             Merging::Merged => {
                 pr.state = PrState::Merged;
                 pr.merged_at = Some(iso(now));
                 pr.blocked = None;
                 pr.eligible_at = None;
-                return Ok(Seen { alert: None, decision: Some(Decision::Merge) });
+                pr.waiting = None;
+                return Ok(Seen { alert: None, decision: Some(Decision::Merge), releases: seen_releases });
             }
-            Merging::Raced => Decision::Wait(Why::Age),
+            Merging::Raced => Decision::Wait(Why::Pushed),
             Merging::Refused(why) => Decision::Fail(why),
         },
         other => other,
     };
     pr.blocked = None;
     pr.eligible_at = None;
+    pr.waiting = None;
     let mut alert = None;
     match &decision {
-        Decision::Wait(_) => pr.eligible_at = Some(eligible),
+        Decision::Wait(why) => {
+            if let Why::Release { until, .. } = why {
+                pr.eligible_at = Some(iso(*until));
+            }
+            pr.waiting = Some(why.text(settings.min_release_age_hours));
+        }
         Decision::Hold(why) => blocked(pr, why.as_str()),
         Decision::Fail(reason) => {
             blocked(pr, reason.as_str());
@@ -667,14 +739,13 @@ pub fn evaluate(fetch: &dyn Fetch, settings: &AutoMerge, collectors: &[Collector
         // Dry run only: carried out otherwise.
         Decision::Merge => {}
     }
-    Ok(Seen { alert, decision: Some(decision) })
+    Ok(Seen { alert, decision: Some(decision), releases: seen_releases })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const HOUR: i64 = 3_600_000;
+    use crate::util::parse_time;
 
     fn t(s: &str) -> Timestamp {
         parse_time(s).expect("a time")
@@ -693,93 +764,110 @@ mod tests {
 
     const OK: Option<Verdict> = Some(Verdict { build: Step::Ok, tests: Step::Ok });
 
-    /// A head first seen at 10:00; decided at `now` with the default 24 hours.
-    fn at(facts: &Facts, verdict: Option<Verdict>, now: &str) -> Decision {
-        decide(facts, verdict, t("2026-12-01T10:00:00Z"), t(now), 24 * HOUR)
+    /// Decided with every release old enough.
+    fn at(facts: &Facts, verdict: Option<Verdict>) -> Decision {
+        decide(facts, verdict, || Ok(Age::Old)).expect("decides")
+    }
+
+    fn aged(age: Age) -> Decision {
+        decide(&facts(), OK, || Ok(age)).expect("decides")
     }
 
     #[test]
-    fn a_passing_pull_request_waits_out_its_age_and_then_merges() {
-        assert_eq!(at(&facts(), OK, "2026-12-02T09:59:59Z"), Decision::Wait(Why::Age));
-        assert_eq!(at(&facts(), OK, "2026-12-02T10:00:00Z"), Decision::Merge);
-        assert_eq!(at(&facts(), OK, "2026-12-09T10:00:00Z"), Decision::Merge);
+    fn a_passing_pull_request_whose_releases_are_old_enough_merges_at_once() {
+        assert_eq!(at(&facts(), OK), Decision::Merge, "its own age never matters");
     }
 
     #[test]
-    fn a_new_push_restarts_the_clock() {
-        // The same pull request, its head replaced at 09:00 the next day: 23 hours since the new head was seen.
-        let now = t("2026-12-02T10:00:00Z");
-        assert_eq!(decide(&facts(), OK, t("2026-12-02T09:00:00Z"), now, 24 * HOUR), Decision::Wait(Why::Age));
-        assert_eq!(decide(&facts(), OK, t("2026-12-01T10:00:00Z"), now, 24 * HOUR), Decision::Merge);
+    fn a_young_release_holds_it_until_that_release_is_old_enough() {
+        let until = t("2026-12-02T10:00:01Z");
+        let what = "npm left-pad 1.0.1 (published 2026-12-01T10:00:01.000Z)".to_string();
+        let waiting = aged(Age::Younger { until, what: what.clone() });
+        assert_eq!(waiting, Decision::Wait(Why::Release { until, what }));
+        assert_eq!(
+            waiting.describe(24.0),
+            "would wait: npm left-pad 1.0.1 (published 2026-12-01T10:00:01.000Z) is under 24 hours old; not before 2026-12-02T10:00:01.000Z"
+        );
+        // Even with CI still running or GitHub still working out mergeability, the release is what it waits on.
+        let pending = Facts { checks: Checks::Pending, ..facts() };
+        let young = Age::Younger { until, what: "x".to_string() };
+        assert!(matches!(decide(&pending, OK, || Ok(young)).expect("decides"), Decision::Wait(Why::Release { .. })));
     }
 
     #[test]
-    fn the_wait_is_configurable() {
-        let now = t("2026-12-01T13:00:00Z");
-        assert_eq!(decide(&facts(), OK, t("2026-12-01T10:00:00Z"), now, 2 * HOUR), Decision::Merge);
-        assert_eq!(decide(&facts(), OK, t("2026-12-01T10:00:00Z"), now, 4 * HOUR), Decision::Wait(Why::Age));
-        assert_eq!(decide(&facts(), OK, t("2026-12-01T13:00:00Z"), now, 0), Decision::Merge);
+    fn a_release_whose_age_cannot_be_established_fails_and_is_told() {
+        let unread = aged(Age::Unread("its release age cannot be established (npm left-pad 1.0.1: no publish time)".to_string()));
+        assert!(matches!(&unread, Decision::Fail(why) if why.contains("cannot be established")), "{unread:?}");
     }
 
     #[test]
-    fn a_draft_fails_however_old() {
+    fn releases_are_only_looked_up_for_a_pull_request_nothing_cheaper_has_decided() {
+        let never = || -> Result<Age> { panic!("no lookup for a pull request that fails or is held anyway") };
+        assert!(matches!(decide(&Facts { draft: true, ..facts() }, OK, never).expect("decides"), Decision::Fail(_)));
+        assert!(matches!(decide(&Facts { checks: Checks::Failing(vec!["ci".to_string()]), ..facts() }, OK, never).expect("decides"), Decision::Fail(_)));
+        assert!(matches!(decide(&facts(), None, never).expect("decides"), Decision::Hold(_)));
+        assert!(matches!(decide(&Facts { title: "Fix CVE-2026-1234".to_string(), ..facts() }, OK, never).expect("decides"), Decision::Hold(_)));
+    }
+
+    #[test]
+    fn a_failing_lookup_is_an_error_to_try_again() {
+        let error = decide(&facts(), OK, || bail!("GET /pad: HTTP 503")).expect_err("not decided");
+        assert!(error.to_string().contains("503"));
+    }
+
+    #[test]
+    fn a_draft_fails_before_anything_else_is_read() {
         let draft = Facts { draft: true, ..facts() };
-        assert!(matches!(at(&draft, OK, "2026-12-09T10:00:00Z"), Decision::Fail(why) if why.contains("draft")));
-        assert!(matches!(at(&draft, OK, "2026-12-01T10:01:00Z"), Decision::Fail(_)), "told at once, not after the wait");
+        assert!(matches!(at(&draft, OK), Decision::Fail(why) if why.contains("draft")));
     }
 
     #[test]
     fn a_conflict_fails() {
         for conflicted in [Facts { mergeable: Some(false), ..facts() }, Facts { mergeable_state: "dirty".to_string(), ..facts() }] {
-            assert!(matches!(at(&conflicted, OK, "2026-12-09T10:00:00Z"), Decision::Fail(why) if why.contains("conflict")));
+            assert!(matches!(at(&conflicted, OK), Decision::Fail(why) if why.contains("conflict")));
         }
     }
 
     #[test]
     fn red_checks_fail_green_pass_pending_wait_and_none_pass() {
-        let late = "2026-12-09T10:00:00Z";
         let red = Facts { checks: Checks::Failing(vec!["build".to_string(), "lint".to_string()]), ..facts() };
-        assert_eq!(at(&red, OK, late), Decision::Fail("CI is red: build, lint".to_string()));
-        assert!(matches!(at(&red, OK, "2026-12-01T10:01:00Z"), Decision::Fail(_)), "red is told before the wait is over");
-        assert_eq!(at(&Facts { checks: Checks::Passing, ..facts() }, OK, late), Decision::Merge);
-        assert_eq!(at(&Facts { checks: Checks::None, ..facts() }, OK, late), Decision::Merge, "a repo with no checks passes");
-        assert_eq!(at(&Facts { checks: Checks::Pending, ..facts() }, OK, late), Decision::Wait(Why::Checks));
+        assert_eq!(at(&red, OK), Decision::Fail("CI is red: build, lint".to_string()));
+        assert!(matches!(at(&red, OK), Decision::Fail(_)), "red is told before the wait is over");
+        assert_eq!(at(&Facts { checks: Checks::Passing, ..facts() }, OK), Decision::Merge);
+        assert_eq!(at(&Facts { checks: Checks::None, ..facts() }, OK), Decision::Merge, "a repo with no checks passes");
+        assert_eq!(at(&Facts { checks: Checks::Pending, ..facts() }, OK), Decision::Wait(Why::Checks));
     }
 
     #[test]
     fn the_responders_verdict_decides_too() {
-        let late = "2026-12-09T10:00:00Z";
         let with = |build, tests| Some(Verdict { build, tests });
-        assert_eq!(at(&facts(), None, late), Decision::Hold("no build and test verdict was recorded".to_string()), "no verdict is never merged blindly");
-        assert!(matches!(at(&facts(), with(Step::Failed, Step::Ok), late), Decision::Fail(why) if why.contains("build failed")));
-        assert!(matches!(at(&facts(), with(Step::Ok, Step::Failed), late), Decision::Fail(why) if why.contains("test failures")));
-        assert_eq!(at(&facts(), with(Step::None, Step::None), late), Decision::Merge, "nothing to build or test is not a failure");
-        assert_eq!(at(&facts(), with(Step::Ok, Step::None), late), Decision::Merge);
+        assert_eq!(at(&facts(), None), Decision::Hold("no build and test verdict was recorded".to_string()), "no verdict is never merged blindly");
+        assert!(matches!(at(&facts(), with(Step::Failed, Step::Ok)), Decision::Fail(why) if why.contains("build failed")));
+        assert!(matches!(at(&facts(), with(Step::Ok, Step::Failed)), Decision::Fail(why) if why.contains("test failures")));
+        assert_eq!(at(&facts(), with(Step::None, Step::None)), Decision::Merge, "nothing to build or test is not a failure");
+        assert_eq!(at(&facts(), with(Step::Ok, Step::None)), Decision::Merge);
     }
 
     #[test]
     fn what_github_has_not_worked_out_yet_waits() {
-        let late = "2026-12-09T10:00:00Z";
-        assert_eq!(at(&Facts { mergeable: None, ..facts() }, OK, late), Decision::Wait(Why::Mergeability));
-        assert_eq!(at(&Facts { mergeable: None, mergeable_state: "unknown".to_string(), ..facts() }, OK, late), Decision::Wait(Why::Mergeability));
+        assert_eq!(at(&Facts { mergeable: None, ..facts() }, OK), Decision::Wait(Why::Mergeability));
+        assert_eq!(at(&Facts { mergeable: None, mergeable_state: "unknown".to_string(), ..facts() }, OK), Decision::Wait(Why::Mergeability));
     }
 
     #[test]
     fn rules_that_block_the_merge_fail() {
-        let late = "2026-12-09T10:00:00Z";
         for state in ["blocked", "behind", "unstable"] {
             let blocked = Facts { mergeable_state: state.to_string(), ..facts() };
-            assert!(matches!(at(&blocked, OK, late), Decision::Fail(_)), "{state}");
+            assert!(matches!(at(&blocked, OK), Decision::Fail(_)), "{state}");
         }
-        assert_eq!(at(&Facts { mergeable_state: "has_hooks".to_string(), ..facts() }, OK, late), Decision::Merge);
+        assert_eq!(at(&Facts { mergeable_state: "has_hooks".to_string(), ..facts() }, OK), Decision::Merge);
     }
 
     #[test]
     fn a_title_that_names_an_advisory_is_held() {
-        let late = "2026-12-09T10:00:00Z";
         for title in ["Fix CVE-2026-1234 in left-pad", "Bump left-pad (GHSA-abcd-ef12-3456)", "bump x, see rustsec-2026-0001"] {
             let named = Facts { title: title.to_string(), ..facts() };
-            assert!(matches!(at(&named, OK, late), Decision::Hold(_)), "{title}");
+            assert!(matches!(at(&named, OK), Decision::Hold(_)), "{title}");
         }
     }
 
@@ -790,7 +878,7 @@ mod tests {
         let some = AutoMerge { except: vec!["acme/legacy*".to_string()], ..AutoMerge::default() };
         assert!(some.allows("acme/api") && !some.allows("Acme/Legacy-shop"));
         assert!(!AutoMerge { enabled: false, ..AutoMerge::default() }.allows("acme/api"));
-        assert_eq!(on.wait_ms(), 24 * HOUR);
+        assert_eq!(on.min_age_ms(), 24 * 3_600_000);
     }
 
     /// GitHub's answers for one commit: check-run pages (a page per entry), and the combined status.
@@ -878,8 +966,9 @@ mod tests {
         assert!(waiting_on(&[]).is_none());
         let (reason, detail) = waiting_on(std::slice::from_ref(&passing)).expect("open");
         assert_eq!((reason, detail.as_str()), (StatusReason::Merge, "pull request to merge itself: https://github.com/acme/api/pull/42 (not checked yet)"));
-        passing.eligible_at = Some("2026-12-02T10:00:00.000Z".to_string());
-        assert!(waiting_on(std::slice::from_ref(&passing)).expect("open").1.ends_with("(not before 2026-12-02T10:00:00.000Z)"));
+        passing.waiting =
+            Some("npm left-pad 1.0.1 (published 2026-12-01T10:00:00.000Z) is under 24 hours old; not before 2026-12-02T10:00:00.000Z".to_string());
+        assert!(waiting_on(std::slice::from_ref(&passing)).expect("open").1.ends_with("is under 24 hours old; not before 2026-12-02T10:00:00.000Z)"));
         let failing = PullRequest { blocked: Some("CI is red: build".to_string()), ..passing.clone() };
         let (reason, detail) = waiting_on(&[passing.clone(), failing]).expect("open");
         assert_eq!(reason, StatusReason::User);

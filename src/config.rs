@@ -17,7 +17,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::automerge::{AutoMerge, DEFAULT_AFTER_HOURS};
+use crate::automerge::{AutoMerge, DEFAULT_MIN_RELEASE_AGE_HOURS};
 use crate::name::{ENV_PREFIX, NAME};
 use crate::vendors::catalog::{VendorFeed, VendorFeedKind};
 
@@ -416,7 +416,7 @@ pub struct Config {
     pub runbooks: Option<PathBuf>,
     pub classifier: Option<ClassifierConfig>,
     pub responder: Option<ResponderConfig>,
-    /// A passing fix pull request merges itself after `afterHours` (`automerge.rs`).
+    /// A passing fix pull request merges itself once its releases are old enough (`automerge.rs`).
     pub auto_merge: AutoMerge,
     pub notify: Vec<NotifierConfig>,
     /// Resolved secret values, for redaction.
@@ -997,7 +997,8 @@ pub fn build_config(raw: &Value, file: &Path, env: &Env) -> Result<Config> {
         });
     }
 
-    // `false` switches it off; an object tunes it. On by default.
+    // `false` switches it off; an object tunes it. On by default. `afterHours` is what the age was called before it
+    // was about releases; a config that still has it keeps working, as the same number.
     let auto_merge = match root.get("autoMerge") {
         None | Some(Value::Null) | Some(Value::Bool(true)) => AutoMerge::default(),
         Some(Value::Bool(false)) => AutoMerge { enabled: false, ..AutoMerge::default() },
@@ -1005,7 +1006,12 @@ pub fn build_config(raw: &Value, file: &Path, env: &Env) -> Result<Config> {
             let m = obj(value, "autoMerge")?;
             AutoMerge {
                 enabled: true,
-                after_hours: num_of(m, "afterHours", "autoMerge", DEFAULT_AFTER_HOURS)?,
+                min_release_age_hours: num_of(
+                    m,
+                    if present(m, "minReleaseAgeHours").is_none() && present(m, "afterHours").is_some() { "afterHours" } else { "minReleaseAgeHours" },
+                    "autoMerge",
+                    DEFAULT_MIN_RELEASE_AGE_HOURS,
+                )?,
                 except: strs_of(m, "except", "autoMerge", &[])?,
                 token: opt_str(m, "token", "autoMerge")?,
             }
@@ -1336,7 +1342,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_merge_is_on_for_24_hours_unless_the_config_says_otherwise() {
+    fn auto_merge_is_on_for_a_release_age_of_24_hours_unless_the_config_says_otherwise() {
         let merge = |extra: Value| {
             let mut raw = json!({ "collectors": [{ "type": "host" }] });
             raw.as_object_mut().expect("an object").extend(extra.as_object().cloned().unwrap_or_default());
@@ -1345,12 +1351,17 @@ mod tests {
         assert_eq!(merge(json!({})).expect("builds"), AutoMerge::default());
         assert!(merge(json!({})).expect("builds").enabled && merge(json!({ "autoMerge": true })).expect("builds").enabled);
         assert!(!merge(json!({ "autoMerge": false })).expect("builds").enabled);
-        let tuned = merge(json!({ "autoMerge": { "afterHours": 48, "except": ["acme/legacy"], "token": "${MERGE_TOKEN}" } })).expect("builds");
+        let tuned = merge(json!({ "autoMerge": { "minReleaseAgeHours": 48, "except": ["acme/legacy"], "token": "${MERGE_TOKEN}" } })).expect("builds");
         assert_eq!(
-            (tuned.enabled, tuned.after_hours, tuned.except.as_slice(), tuned.token.as_deref()),
+            (tuned.enabled, tuned.min_release_age_hours, tuned.except.as_slice(), tuned.token.as_deref()),
             (true, 48.0, &["acme/legacy".to_string()][..], Some("ghp_merge_token"))
         );
-        assert!(merge(json!({ "autoMerge": { "afterHours": 0 } })).expect_err("a wait must be positive").to_string().contains("autoMerge.afterHours"));
+        let hours = |auto: Value| merge(json!({ "autoMerge": auto })).map(|m| m.min_release_age_hours);
+        assert_eq!(hours(json!({ "afterHours": 36 })).expect("builds"), 36.0, "the old key is the same setting");
+        assert_eq!(hours(json!({ "afterHours": 36, "minReleaseAgeHours": 12 })).expect("builds"), 12.0, "the new key wins");
+        assert_eq!(hours(json!({ "except": [] })).expect("builds"), 24.0);
+        assert!(hours(json!({ "minReleaseAgeHours": 0 })).expect_err("an age must be positive").to_string().contains("autoMerge.minReleaseAgeHours"));
+        assert!(hours(json!({ "afterHours": 0 })).expect_err("an age must be positive").to_string().contains("autoMerge.afterHours"));
         assert!(merge(json!({ "autoMerge": "yes" })).is_err());
     }
 

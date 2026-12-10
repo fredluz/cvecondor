@@ -414,7 +414,8 @@ fn record_report(config: &Config, key: Option<&str>, file: Option<&str>) -> Resu
     Ok(done.unwrap_or_else(|| "A cycle is running; try again in a minute.".to_string()))
 }
 
-/// What the automatic merge would do with one pull request now: everything is read, nothing is merged.
+/// What the automatic merge would do with one pull request now: everything is read, nothing is merged. The versions
+/// it moves to are listed with their publish times, as the registries give them.
 fn check_pr(config: &Config, url: Option<&str>, build: Option<&str>, tests: Option<&str>) -> Result<String> {
     use crate::automerge::{PrState, PullRequest, Step, Verdict};
     let Some(url) = url else { bail!("URL: the pull request, https://github.com/<owner>/<name>/pull/<N>") };
@@ -423,15 +424,27 @@ fn check_pr(config: &Config, url: Option<&str>, build: Option<&str>, tests: Opti
     };
     let verdict = step("build", build)?.zip(step("tests", tests)?).map(|(build, tests)| Verdict { build, tests });
     let mut pr = PullRequest { verdict, ..PullRequest::new(url) };
-    let seen = crate::automerge::evaluate(&crate::http::Net, &config.auto_merge, &config.collectors, &mut pr, util::now(), true)?;
+    let now = util::now();
+    let registries = crate::releases::Registries::new(&crate::http::Net);
+    let seen = crate::automerge::evaluate(&crate::http::Net, &registries, &config.auto_merge, &config.collectors, &mut pr, now, true)?;
     let what = match (pr.state, &seen.decision, &pr.blocked) {
         (PrState::Merged, ..) => "is already merged".to_string(),
         (PrState::Closed, ..) => "is closed without a merge".to_string(),
-        (_, Some(decision), _) => format!("{} (the age is not counted: a head's wait starts when the watcher first sees it)", decision.describe()),
+        (_, Some(decision), _) => decision.describe(config.auto_merge.min_release_age_hours),
         (_, None, Some(why)) => format!("would be left to you: {why}"),
         (_, None, None) => "was not looked at".to_string(),
     };
-    Ok(format!("{} {what}.", pr.short()))
+    let mut text = format!("{} {what}.", pr.short());
+    if !seen.releases.is_empty() {
+        text.push_str(&format!(
+            "\nVersions it moves to (each must have been published at least {} ago):",
+            crate::releases::hours_text(config.auto_merge.min_release_age_hours)
+        ));
+        for line in crate::releases::describe(&seen.releases, now, config.auto_merge.min_age_ms()) {
+            text.push_str(&format!("\n  {line}"));
+        }
+    }
+    Ok(text)
 }
 
 /// Closes a case the user dismissed: nothing more is asked of anyone for it, and the watcher never reopens it on
@@ -598,7 +611,10 @@ pub(crate) fn auto_merge_text(config: &Config) -> String {
         return "off (fix pull requests wait for you)".to_string();
     }
     let except = if a.except.is_empty() { String::new() } else { format!(", except {}", a.except.join(", ")) };
-    format!("a passing fix pull request merges itself once its newest commit has sat {} h{except}", a.after_hours)
+    format!(
+        "a passing fix pull request merges itself once every release it moves to was published at least {} ago{except}",
+        crate::releases::hours_text(a.min_release_age_hours)
+    )
 }
 
 pub(crate) fn responder_text(config: &Config) -> String {

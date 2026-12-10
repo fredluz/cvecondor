@@ -24,7 +24,7 @@ use crate::automerge::{self, PrState, PullRequest};
 use crate::config::{Config, Mode, NotifyEvent, redact};
 use crate::cvelist;
 use crate::feeds::{FeedState, NEWS_SOURCES, NodeIndexEntry, PollOptions, PollResult, ProseItem, SOURCES, SourceDef, poll_sources};
-use crate::fixes::{FixWait, WaitPackage, check_wait, describe_wait};
+use crate::fixes::{Checked, FixWait, MinAge, WaitPackage, check_wait, describe_wait};
 use crate::http::Fetch;
 use crate::judged::Judged;
 use crate::matching::{
@@ -32,6 +32,7 @@ use crate::matching::{
     node_index_matches, osv_family, osv_fixes, osv_query, osv_record, osv_severity, place_name, prose_candidates, secrets_at_risk, target_for,
 };
 use crate::notify::{Notice, Notifier};
+use crate::releases::{Registries, hours_text};
 use crate::responder::message_of;
 use crate::retry::{self, Queue};
 use crate::secrets::{Exposure, SecretFinding, finding_key};
@@ -2233,6 +2234,8 @@ impl Cycle<'_, '_> {
         let config = self.config;
         let open = |c: &Case| c.status() != CaseStatus::Closed && c.pull_requests.as_deref().is_some_and(|prs| prs.iter().any(|p| p.state == PrState::Open));
         let keys: Vec<String> = self.cases.values().filter(|c| open(c)).map(|c| c.key.clone()).collect();
+        // One reader for the cycle: a package several pull requests move to is asked about once.
+        let registries = Registries::new(self.deps.fetch);
         for key in keys {
             let Some(c) = self.cases.get_mut(&key) else { continue };
             let report = c.report.clone();
@@ -2245,7 +2248,7 @@ impl Cycle<'_, '_> {
                     continue;
                 }
                 looked = true;
-                match automerge::evaluate(self.deps.fetch, &config.auto_merge, &config.collectors, pr, self.now, false).map(|seen| seen.alert) {
+                match automerge::evaluate(self.deps.fetch, &registries, &config.auto_merge, &config.collectors, pr, self.now, false).map(|seen| seen.alert) {
                     Ok(None) => {}
                     Ok(Some(alert)) => {
                         let notice = Notice {
@@ -2310,6 +2313,7 @@ impl Cycle<'_, '_> {
             .map(|c| c.key.clone())
             .collect();
         let json = |w: &FixWait| serde_json::to_string(w).unwrap_or_default();
+        let age = MinAge { now: self.now, ms: self.config.auto_merge.min_age_ms() };
         for key in keys {
             let Some(c) = self.cases.get_mut(&key) else { continue };
             if let Some(checked_at) = c.wait_checked_at.as_deref().and_then(parse_time)
@@ -2319,12 +2323,26 @@ impl Cycle<'_, '_> {
             }
             c.wait_checked_at = Some(self.at.clone());
             let mut checked: IndexSet<String> = c.waits_checked.clone().unwrap_or_default().into_iter().collect();
+            let mut young: Vec<String> = Vec::new();
             for wait in c.waiting_for.clone().unwrap_or_default() {
                 let id = json(&wait);
-                match check_wait(&wait, fetch, Some(&osv_fixed)) {
-                    Ok(shipped) => {
+                match check_wait(&wait, fetch, Some(&osv_fixed), Some(age)) {
+                    Ok(Checked::Open) => {
+                        checked.insert(id);
+                    }
+                    Ok(Checked::Young { release, until }) => {
+                        checked.insert(id);
+                        young.push(format!(
+                            "{release} is out but not {} old yet (not before {})",
+                            hours_text(self.config.auto_merge.min_release_age_hours),
+                            iso(until)
+                        ));
+                    }
+                    Ok(Checked::Shipped(shipped)) => {
                         let first = checked.insert(id);
-                        let Some(shipped) = shipped.filter(|s| !s.is_empty()) else { continue };
+                        if shipped.is_empty() {
+                            continue;
+                        }
                         if let Some(waits) = c.waiting_for.as_mut()
                             && let Some(at) = waits.iter().position(|w| *w == wait)
                         {
@@ -2344,6 +2362,12 @@ impl Cycle<'_, '_> {
                         break;
                     }
                     Err(e) => record_error(self.config, &mut self.summary, &format!("fix check {key}"), &e),
+                }
+            }
+            if !young.is_empty() && c.status() == CaseStatus::Waiting && c.status_reason() == Some(StatusReason::Upstream) {
+                let detail = format!("a fixed release old enough to use: {}", young.join("; "));
+                if c.status_detail() != detail {
+                    settle(c, CaseStatus::Waiting, Some(StatusReason::Upstream), detail, &self.at);
                 }
             }
             let remaining: Vec<String> = c.waiting_for.iter().flatten().map(json).collect();

@@ -96,11 +96,14 @@
     // In a container, the claude login: "CLAUDE_CODE_OAUTH_TOKEN": "${CLAUDE_CODE_OAUTH_TOKEN}" (from `claude setup-token`).
   },
 
-  // A passing fix PR merges itself once its newest commit has sat afterHours (a day for a poisoned release to be caught
-  // and pulled): it merges cleanly, its CI checks pass and the responder's run found build and tests no worse than the
-  // base branch's. A push restarts the wait. Failing PRs wait on you, with one urgent line per failing push. On by default;
-  // "autoMerge": false turns it off. The GitHub token needs the permission to merge, or "token" names one that has it.
-  "autoMerge": { "afterHours": 24, "except": ["your-org/legacy-app"] },
+  // Fix PRs only move to releases published at least minReleaseAgeHours ago (a day for a poisoned release to be caught
+  // and pulled), and the watcher checks that itself from the PR's files and each registry's publish time. A passing PR
+  // whose releases are all that old merges itself: it merges cleanly, its CI checks pass and the responder's run found
+  // build and tests no worse than the base branch's. How long the PR has been open does not matter. A release that is
+  // too young holds it; one whose age cannot be read, or a failing PR, waits on you with one urgent line per push. On by
+  // default; "autoMerge": false turns it off. The GitHub token needs the permission to merge, or "token" names one that
+  // has it. (afterHours is the old name of minReleaseAgeHours and is still read.)
+  "autoMerge": { "minReleaseAgeHours": 24, "except": ["your-org/legacy-app"] },
 
   // Where urgent things reach you: one short line, only when something is exploitable now or a workaround or stop is
   // under way (events: ["urgent"], the default). Everything else is kept under reports/ and in the inbox, which your

@@ -250,6 +250,10 @@ pub fn build_prompt(config: &Config, c: &Case, case_file: &Path, mode: Mode, wor
         "## This case".to_string(),
         String::new(),
         format!("MODE: {mode_text}"),
+        format!(
+            "Release age: {}. A fix pull request only moves a package or image to a version published at least that long ago (`common.md`, \"Fix pull requests only move to releases old enough\").",
+            crate::releases::hours_text(config.auto_merge.min_release_age_hours)
+        ),
         format!("Working directory (yours; scratch): {}", workdir.display()),
         format!("Triage: write {} (format in the triage brief) before you follow the path.", workdir.join("triage.json").display()),
         format!(

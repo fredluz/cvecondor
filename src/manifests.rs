@@ -360,9 +360,15 @@ fn substitute(text: &str, vars: &HashMap<String, String>) -> Option<String> {
 }
 
 fn dockerfile_images(text: &str) -> Vec<String> {
+    dockerfile_scan(text).0
+}
+
+/// The images a Dockerfile builds on, and the references it names that a variable with no value leaves unknowable.
+fn dockerfile_scan(text: &str) -> (Vec<String>, Vec<String>) {
     let mut args: HashMap<String, String> = HashMap::new();
     let mut stages: HashSet<String> = HashSet::new();
     let mut images = Vec::new();
+    let mut unresolved = Vec::new();
     let mut staged = false;
     let joined = re!(r"\\[ \t]*\r?\n").replace_all(text, " ");
     for raw in split_lines(&joined) {
@@ -383,12 +389,14 @@ fn dockerfile_images(text: &str) -> Vec<String> {
         let Some(from) = re!(r"(?i)^FROM\s+([^\n\r\u{2028}\u{2029}]+)$").captures(line) else { continue };
         staged = true;
         let words: Vec<&str> = from[1].split_whitespace().filter(|word| !word.starts_with("--")).collect();
-        let image = substitute(words.first().copied().unwrap_or(""), &args);
-        if let Some(image) = image
-            && !image.is_empty()
-            && !stages.contains(&image.to_lowercase())
-        {
-            images.push(image);
+        let first = words.first().copied().unwrap_or("");
+        match substitute(first, &args) {
+            Some(image) => {
+                if !image.is_empty() && !stages.contains(&image.to_lowercase()) {
+                    images.push(image);
+                }
+            }
+            None => unresolved.push(first.to_string()),
         }
         if words.get(1).is_some_and(|w| w.eq_ignore_ascii_case("as"))
             && let Some(stage) = words.get(2)
@@ -396,11 +404,16 @@ fn dockerfile_images(text: &str) -> Vec<String> {
             stages.insert(stage.to_lowercase());
         }
     }
-    images
+    (images, unresolved)
 }
 
 fn compose_images(text: &str) -> Vec<String> {
+    compose_scan(text).0
+}
+
+fn compose_scan(text: &str) -> (Vec<String>, Vec<String>) {
     let mut images = Vec::new();
+    let mut unresolved = Vec::new();
     // JS `(['"]?)([^'"\s#]+)\1`: an optional quote that must close after the name. Backreferences don't exist here: check the closer.
     for m in jsre!(r#"(?m)^\s*image:\s*(['"]?)([^'"\s#]+)"#).captures_iter(text) {
         let quote = &m[1];
@@ -408,13 +421,16 @@ fn compose_images(text: &str) -> Vec<String> {
         if !quote.is_empty() && !text[name.end()..].starts_with(quote) {
             continue;
         }
-        if let Some(image) = substitute(name.as_str(), &HashMap::new())
-            && !image.is_empty()
-        {
-            images.push(image);
+        match substitute(name.as_str(), &HashMap::new()) {
+            Some(image) => {
+                if !image.is_empty() {
+                    images.push(image);
+                }
+            }
+            None => unresolved.push(name.as_str().to_string()),
         }
     }
-    images
+    (images, unresolved)
 }
 
 fn runtime_image(repository: &str) -> Option<&'static str> {
@@ -665,6 +681,134 @@ pub fn is_repo_file(path: &str) -> bool {
     !is_vendored(path) && file_type(path).is_some()
 }
 
+/// The packages a lockfile takes from a git source instead of the public registry: (name, version, the source with
+/// its revision). A registry's publish time says nothing about these, and a new revision keeps name and version.
+pub fn git_sources(path: &str, text: &str) -> Vec<(String, String, String)> {
+    if is_vendored(path) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    match base_of(path) {
+        base @ ("Cargo.lock" | "uv.lock" | "poetry.lock") => {
+            for block in re!(r"(?m)^\[\[package\]\]\s*$").split(text).skip(1) {
+                let field = |key: &str| Regex::new(&format!(r#"(?m)^{key}\s*=\s*"([^"]+)""#)).ok().and_then(|r| r.captures(block)).map(|m| m[1].to_string());
+                let source = match base {
+                    "Cargo.lock" => field("source").filter(|s| s.starts_with("git+")),
+                    "uv.lock" => re!(r#"(?m)^source\s*=\s*\{[^}\n]*\bgit\s*=\s*"([^"]+)""#).captures(block).map(|m| m[1].to_string()),
+                    _ => re!(r#"(?m)^type\s*=\s*"git""#).is_match(block).then(|| {
+                        let url = re!(r#"(?m)^url\s*=\s*"([^"]+)""#).captures(block).map_or_else(String::new, |m| m[1].to_string());
+                        format!("{url}#{}", field("resolved_reference").unwrap_or_default())
+                    }),
+                };
+                if let (Some(name), Some(version), Some(source)) = (field("name"), field("version"), source) {
+                    out.push((name, version, source));
+                }
+            }
+        }
+        "package-lock.json" | "npm-shrinkwrap.json" => {
+            let lock: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+            for (key, entry) in lock.get("packages").and_then(Value::as_object).into_iter().flatten() {
+                let resolved = entry.get("resolved").and_then(Value::as_str).unwrap_or("");
+                if ["git+", "git:", "github:", "gitlab:", "bitbucket:"].iter().any(|p| resolved.starts_with(p)) {
+                    let name = key.rsplit("node_modules/").next().unwrap_or(key);
+                    out.push((name.to_string(), entry.get("version").and_then(Value::as_str).unwrap_or("").to_string(), resolved.to_string()));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// A file that pins package, runtime or image versions: any `parse_repo_file` reads, but the deploy-platform ones.
+pub fn names_versions(path: &str) -> bool {
+    !is_vendored(path) && !matches!(file_type(path), None | Some(FileType::Platform))
+}
+
+/// What a manifest asks of each dependency: name → (the requirement as written, whether it names one exact release).
+type Specs = HashMap<String, (String, bool)>;
+
+fn package_json_specs(text: &str) -> Specs {
+    let Ok(pkg) = serde_json::from_str::<Value>(text) else { return Specs::new() };
+    let mut out = Specs::new();
+    for field in ["dependencies", "optionalDependencies", "devDependencies"] {
+        for (name, spec) in pkg.get(field).and_then(Value::as_object).into_iter().flatten() {
+            if let Some(spec) = spec.as_str() {
+                let exact = re!(r"^=?v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$").is_match(js_trim(spec));
+                out.insert(name.clone(), (spec.to_string(), exact));
+            }
+        }
+    }
+    out
+}
+
+fn requirements_specs(text: &str) -> Specs {
+    let mut out = Specs::new();
+    for line in split_lines(text) {
+        let line = re!(r"(^|\s)#.*$").replace(line, "");
+        let line = js_trim(line.split(';').next().unwrap_or(""));
+        if line.is_empty() || line.starts_with('-') {
+            continue;
+        }
+        let Some(m) = re!(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*(.*)$").captures(line) else { continue };
+        let rest = m[2].trim();
+        // A URL or a path names its own release; only a bare name or an operator leaves it to the installer.
+        if !(rest.is_empty() || rest.starts_with(['<', '>', '=', '!', '~'])) {
+            continue;
+        }
+        let exact = rest.strip_prefix("==").is_some_and(|v| !v.starts_with('=') && plain_version(v.trim()));
+        out.insert(m[1].to_lowercase(), (rest.to_string(), exact));
+    }
+    out
+}
+
+fn pyproject_specs(text: &str) -> Specs {
+    let mut out = Specs::new();
+    let mut section = String::new();
+    for line in split_lines(text) {
+        if let Some(header) = re!(r"^\s*\[+([^\]]+)\]+").captures(line) {
+            section = header[1].trim().to_lowercase();
+            continue;
+        }
+        for m in re!(r#"["']([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*([<>=!~][^"']*)["']"#).captures_iter(line) {
+            let exact = m[2].strip_prefix("==").is_some_and(|v| !v.starts_with('=') && plain_version(v.trim()));
+            out.insert(m[1].to_lowercase(), (m[2].trim().to_string(), exact));
+        }
+        // Poetry's tables: `name = "^1.2"` or `name = { version = "^1.2", … }`.
+        if section.contains("dependencies")
+            && let Some(m) = re!(r#"^\s*([A-Za-z0-9_.-]+)\s*=\s*(?:"([^"]*)"|\{[^}]*version\s*=\s*"([^"]*)")"#).captures(line)
+            && !m[1].eq_ignore_ascii_case("python")
+        {
+            let spec = m.get(2).or_else(|| m.get(3)).map_or("", |s| s.as_str()).trim().to_string();
+            let exact = plain_version(spec.trim_start_matches("==").trim());
+            out.insert(m[1].to_lowercase(), (spec, exact));
+        }
+    }
+    out
+}
+
+/// The dependencies a manifest changes to something that is not one exact release (a range, a tag), where no lockfile
+/// among `siblings` (the files the change touches) resolves it: the release that gets installed is chosen later, and
+/// nothing in the change names it. `before` is empty for a new file.
+pub fn unresolved_dependency_changes(path: &str, before: &str, after: &str, siblings: &[String]) -> Vec<String> {
+    if is_vendored(path) {
+        return Vec::new();
+    }
+    let (base, dir) = (base_of(path), dir_of(path));
+    let beside = |names: &[&str]| siblings.iter().any(|s| s != path && dir_of(s) == dir && names.contains(&base_of(s)));
+    let read: fn(&str) -> Specs = match file_type(path) {
+        Some(FileType::PackageJson) if !beside(&NPM_LOCKS) => package_json_specs,
+        Some(FileType::Pyproject) if !beside(&["uv.lock", "poetry.lock"]) => pyproject_specs,
+        Some(FileType::Lock) if base.starts_with("requirements") && base.ends_with(".txt") => requirements_specs,
+        _ => return Vec::new(),
+    };
+    let was = read(before);
+    let mut names: Vec<String> =
+        read(after).into_iter().filter(|(name, (spec, exact))| !exact && was.get(name).map(|(s, _)| s) != Some(spec)).map(|(name, _)| name).collect();
+    names.sort();
+    names
+}
+
 /// A Dockerfile or compose file, which names the images the repo runs.
 pub fn names_images(path: &str) -> bool {
     !is_vendored(path) && matches!(file_type(path), Some(FileType::Dockerfile | FileType::Compose))
@@ -680,6 +824,19 @@ pub fn image_references(path: &str, text: &str) -> Option<Vec<String>> {
         Some(FileType::Dockerfile) => Some(dockerfile_images(text)),
         Some(FileType::Compose) => Some(compose_images(text)),
         _ => None,
+    }
+}
+
+/// The references a Dockerfile or compose file names that cannot be resolved (a variable with no value in the file):
+/// what image they stand for is decided where the file is used. Empty for any other file.
+pub fn unresolved_image_references(path: &str, text: &str) -> Vec<String> {
+    if is_vendored(path) {
+        return Vec::new();
+    }
+    match file_type(path) {
+        Some(FileType::Dockerfile) => dockerfile_scan(text).1,
+        Some(FileType::Compose) => compose_scan(text).1,
+        _ => Vec::new(),
     }
 }
 
