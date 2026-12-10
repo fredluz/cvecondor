@@ -2285,6 +2285,27 @@ fn an_image_a_variable_with_no_value_names_is_held() {
 }
 
 #[test]
+fn a_deleted_lockfile_does_not_hide_the_manifest_that_names_a_young_release() {
+    let manifest = |version: &str| format!(r#"{{"dependencies": {{"left-pad": "{version}"}}}}"#);
+    let h = pr_harness(json!({}), BLOCK_OK, "aaa", green(), json!({}));
+    h.net(|n| {
+        changes(
+            n,
+            "aaa",
+            json!([{ "filename": "package.json", "status": "modified" }, { "filename": "package-lock.json", "status": "removed" }]),
+            &[("package.json", manifest("1.0.0"), manifest("1.0.1"))],
+        );
+        publish(n, "left-pad", &[("1.0.0", "2026-09-01T00:00:00.000Z"), ("1.0.1", "2026-10-21T07:00:00.000Z")]);
+    });
+    h.cycle();
+    assert!(writes(&h).is_empty(), "the lockfile is gone, so the manifest's pin is what is installed");
+    assert!(h.told(NotifyEvent::Urgent).is_empty(), "a young release only waits");
+    h.advance(24 * HOUR);
+    h.cycle();
+    assert_eq!(writes(&h).len(), 1);
+}
+
+#[test]
 fn a_dependency_moved_to_a_range_with_no_lockfile_in_the_change_is_held() {
     let manifest = |spec: &str| format!(r#"{{"dependencies": {{"left-pad": "{spec}"}}}}"#);
     let h = pr_harness(json!({}), BLOCK_OK, "aaa", green(), json!({}));

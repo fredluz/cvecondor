@@ -29,7 +29,7 @@ use crate::automerge::Client;
 use crate::fixes::encode_uri_component;
 use crate::http::{Fetch, Request};
 use crate::manifests::{
-    RepoFindingKind, image_references, names_images, names_versions, parse_repo_file, unresolved_dependency_changes, unresolved_image_references,
+    RepoFindingKind, git_sources, image_references, names_images, names_versions, parse_repo_file, unresolved_dependency_changes, unresolved_image_references,
 };
 use crate::name::USER_AGENT;
 use crate::util::{iso, parse_time};
@@ -228,6 +228,12 @@ fn versions_in(path: &str, text: &str, siblings: &[String]) -> BTreeSet<Release>
             RepoFindingKind::Image | RepoFindingKind::Os | RepoFindingKind::Platform => {}
         }
     }
+    // A package from a git source is not the registry's package of that name and version, and a new revision keeps
+    // both: it is told apart by its source, and held, since no registry dates it.
+    for (name, version, source) in git_sources(path, text) {
+        out.retain(|r| !(r.kind == Kind::Package && r.name == name && r.version == version));
+        out.insert(Release::unreadable(Kind::Package, &name, &source, format!("{name} comes from a git source ({source}), which no registry dates")));
+    }
     out
 }
 
@@ -252,7 +258,8 @@ pub fn read_changes(client: &Client, repo: &str, number: u64, base: &str, head: 
     if !files.iter().any(|f| names_versions(&f.filename)) {
         return Ok(vec![Release::unreadable(Kind::File, "the pull request", "", "it changes no file that CVECondor reads package or image versions from")]);
     }
-    let siblings: Vec<String> = files.iter().map(|f| f.filename.clone()).collect();
+    // A deleted file is not beside anything at the head.
+    let siblings: Vec<String> = files.iter().filter(|f| f.status != "removed").map(|f| f.filename.clone()).collect();
     let mut brought: BTreeSet<Release> = BTreeSet::new();
     for file in files.iter().filter(|f| f.status != "removed" && names_versions(&f.filename)) {
         let Some(text) = client.raw(&format!("{repo}/contents/{}?ref={head}", encode_path(&file.filename)))? else {
@@ -722,6 +729,28 @@ mod tests {
         assert_eq!(at("docker.io", "node", "22-alpine", None), Lookup::At(t("2026-12-01T04:00:00Z")), "no digest: the tag's push");
         assert_eq!(at("quay.io", "acme/app", "1", Some("sha256:now")), Lookup::At(Timestamp::from_second(1_796_100_000).expect("a time")));
         assert!(matches!(at("quay.io", "acme/app", "1", Some("sha256:old")), Lookup::Unknown(_)));
+    }
+
+    #[test]
+    fn a_git_dependency_is_held_and_a_new_revision_of_it_is_a_new_release() {
+        let lock = |rev: &str| {
+            format!(
+                "[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"fork\"\nversion = \"0.1.0\"\nsource = \"git+https://github.com/acme/fork?branch=main#{rev}\"\n"
+            )
+        };
+        let siblings = [];
+        let (old, new) = (versions_in("Cargo.lock", &lock("aaa"), &siblings), versions_in("Cargo.lock", &lock("bbb"), &siblings));
+        let brought: Vec<&Release> = new.iter().filter(|r| !old.contains(r)).collect();
+        assert_eq!(brought.len(), 1, "{brought:?}");
+        assert!(brought[0].unread.as_deref().is_some_and(|why| why.contains("git source")), "{brought:?}");
+        assert!(new.iter().any(|r| r.name == "serde" && r.published_at.is_none() && r.unread.is_none()), "registry packages are read as before");
+        assert!(!new.iter().any(|r| r.name == "fork" && r.unread.is_none()), "no registry's fork 0.1.0 stands in for it");
+        let uv = "[[package]]\nname = \"lib\"\nversion = \"2.0.0\"\nsource = { git = \"https://github.com/acme/lib?rev=abc#abc123\" }\n";
+        assert!(versions_in("uv.lock", uv, &siblings).iter().all(|r| r.unread.is_some()));
+        let poetry = "[[package]]\nname = \"lib\"\nversion = \"2.0.0\"\n\n[package.source]\ntype = \"git\"\nurl = \"https://github.com/acme/lib.git\"\nresolved_reference = \"abc123\"\n";
+        assert!(versions_in("poetry.lock", poetry, &siblings).iter().all(|r| r.unread.as_deref().is_some_and(|w| w.contains("abc123"))));
+        let npm = r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/dep":{"version":"1.0.0","resolved":"git+ssh://git@github.com/acme/dep.git#abc"}}}"#;
+        assert!(versions_in("package-lock.json", npm, &siblings).iter().all(|r| r.unread.is_some()));
     }
 
     #[test]

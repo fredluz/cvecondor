@@ -681,6 +681,45 @@ pub fn is_repo_file(path: &str) -> bool {
     !is_vendored(path) && file_type(path).is_some()
 }
 
+/// The packages a lockfile takes from a git source instead of the public registry: (name, version, the source with
+/// its revision). A registry's publish time says nothing about these, and a new revision keeps name and version.
+pub fn git_sources(path: &str, text: &str) -> Vec<(String, String, String)> {
+    if is_vendored(path) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    match base_of(path) {
+        base @ ("Cargo.lock" | "uv.lock" | "poetry.lock") => {
+            for block in re!(r"(?m)^\[\[package\]\]\s*$").split(text).skip(1) {
+                let field = |key: &str| Regex::new(&format!(r#"(?m)^{key}\s*=\s*"([^"]+)""#)).ok().and_then(|r| r.captures(block)).map(|m| m[1].to_string());
+                let source = match base {
+                    "Cargo.lock" => field("source").filter(|s| s.starts_with("git+")),
+                    "uv.lock" => re!(r#"(?m)^source\s*=\s*\{[^}\n]*\bgit\s*=\s*"([^"]+)""#).captures(block).map(|m| m[1].to_string()),
+                    _ => re!(r#"(?m)^type\s*=\s*"git""#).is_match(block).then(|| {
+                        let url = re!(r#"(?m)^url\s*=\s*"([^"]+)""#).captures(block).map_or_else(String::new, |m| m[1].to_string());
+                        format!("{url}#{}", field("resolved_reference").unwrap_or_default())
+                    }),
+                };
+                if let (Some(name), Some(version), Some(source)) = (field("name"), field("version"), source) {
+                    out.push((name, version, source));
+                }
+            }
+        }
+        "package-lock.json" | "npm-shrinkwrap.json" => {
+            let lock: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+            for (key, entry) in lock.get("packages").and_then(Value::as_object).into_iter().flatten() {
+                let resolved = entry.get("resolved").and_then(Value::as_str).unwrap_or("");
+                if ["git+", "git:", "github:", "gitlab:", "bitbucket:"].iter().any(|p| resolved.starts_with(p)) {
+                    let name = key.rsplit("node_modules/").next().unwrap_or(key);
+                    out.push((name.to_string(), entry.get("version").and_then(Value::as_str).unwrap_or("").to_string(), resolved.to_string()));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 /// A file that pins package, runtime or image versions: any `parse_repo_file` reads, but the deploy-platform ones.
 pub fn names_versions(path: &str) -> bool {
     !is_vendored(path) && !matches!(file_type(path), None | Some(FileType::Platform))
