@@ -22,7 +22,7 @@ use crate::config::NotifyEvent;
 use crate::notify::Notice;
 use crate::state::{read_state, write_state};
 use crate::util::{iso, parse_time};
-use crate::watch::{Case, ResponseRecord, ResponseState};
+use crate::watch::{Case, CaseStatus, ResponseRecord, ResponseState};
 
 /// `retries.json` in the state dir.
 const FILE: &str = "retries.json";
@@ -332,10 +332,15 @@ fn report_head(record: &ResponseRecord) -> String {
 }
 
 /// Folds finished responses into the queue: a failed run queues its case (or lengthens its wait), a finished one
-/// takes it off. A record is counted once, so every failed record of an earlier version is picked up the first time.
+/// takes it off, and so does a case that no longer exists or was closed (by the watcher or by triage) while it waited.
+/// A record is counted once, so every failed record of an earlier version is picked up the first time.
 pub fn absorb(queue: &mut Queue, records: &[ResponseRecord], cases: &indexmap::IndexMap<String, Case>, now: Timestamp) -> Absorbed {
     let mut out = Absorbed::default();
-    queue.entries.retain(|key, _| cases.contains_key(key));
+    // Through `done`, so the pause and the told causes follow the entries that are left.
+    let gone: Vec<String> = queue.entries.keys().filter(|key| cases.get(*key).is_none_or(|c| c.status() == CaseStatus::Closed)).cloned().collect();
+    for key in gone {
+        queue.done(&key);
+    }
     queue.forget_settled();
     queue.counted.retain(|key, _| cases.contains_key(key));
     for record in records {
@@ -401,6 +406,45 @@ mod tests {
 
     fn t(s: &str) -> Timestamp {
         parse_time(s).expect("a time")
+    }
+
+    fn case_with_status(key: &str, status: &str) -> Case {
+        serde_json::from_value(serde_json::json!({
+            "key": key, "kind": "vulnerability", "title": key, "state": "handled", "reason": "high", "severity": "high", "fixAvailable": false,
+            "status": status, "firstSeen": "", "updatedAt": ""
+        }))
+        .expect("the case parses")
+    }
+
+    #[test]
+    fn a_queued_case_that_closes_leaves_the_queue_and_its_cause_can_be_said_again() {
+        let now = t("2026-10-22T10:00:00Z");
+        let reason = "exit 1: Invalid API key · Please run /login";
+        let mut queue = Queue::default();
+        for _ in 0..3 {
+            queue.fail("A", reason, now, now);
+        }
+        queue.fail("B", "exit 1: You've hit your session limit · resets 7:40pm (UTC)", now, now);
+        assert!(queue.stuck(now).is_some());
+        assert!(queue.paused_until.is_some());
+
+        let mut cases = IndexMap::new();
+        cases.insert("A".to_string(), case_with_status("A", "open"));
+        cases.insert("B".to_string(), case_with_status("B", "open"));
+        absorb(&mut queue, &[], &cases, now);
+        assert_eq!(queue.entries.len(), 2, "open cases stay queued");
+
+        cases.insert("A".to_string(), case_with_status("A", "closed"));
+        cases.insert("B".to_string(), case_with_status("B", "closed"));
+        absorb(&mut queue, &[], &cases, now);
+        assert!(queue.entries.is_empty(), "closed cases are taken off");
+        assert!(queue.told_causes.is_empty(), "no entry keeps a cause told");
+        assert!(queue.paused_until.is_none(), "a closed case's limit no longer pauses the others");
+
+        for _ in 0..3 {
+            queue.fail("C", reason, now, now);
+        }
+        assert!(queue.stuck(now).is_some(), "the next outage is said again");
     }
 
     #[test]
